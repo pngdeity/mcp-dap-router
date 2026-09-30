@@ -1,0 +1,45 @@
+{
+  "generated_by": "verify/z3/id_mapping.py",
+  "note": "Asserted at init by internal/core TestContract. Do not edit by hand.",
+  "z3_version": "5.1.0",
+  "constants": {
+    "max_servers": 2048,
+    "kind_count": 4,
+    "int32_min": -2147483648,
+    "int32_max": 2147483647,
+    "virtual_id_zero_reserved": true,
+    "epoch_zero_reserved": true,
+    "kinds": {
+      "thread": 0,
+      "frame": 1,
+      "variable": 2,
+      "breakpoint": 3
+    }
+  },
+  "proved": {
+    "counter monotonicity: virtual ids strictly increase and skip 0": true,
+    "injectivity: distinct DAP identities receive distinct virtual ids": true,
+    "reversibility: Resolve(Virtualize(x)) returns x exactly": true,
+    "cross-kind separation: equal ids in different kinds do not collide": true,
+    "sign safety: negative sentinels cannot alias positive ids": true,
+    "epoch retirement: a stale handle never names a new object": true,
+    "dealloc safety: revoking one handle cannot disturb another": true,
+    "server isolation: releasing A leaves every B handle intact": true,
+    "server ids are bounded by MaxServers": true,
+    "control: a kind-agnostic allocator admits a collision (must be SAT)": true,
+    "control: unsigned widening aliases -1 onto 0xFFFFFFFF (must be SAT)": true,
+    "control: a rewinding counter reissues a value (must be SAT)": true,
+    "control: keying without epoch lets a stale handle alias a new object (must be SAT)": true,
+    "control: without tombstones stale and garbage are indistinguishable (must be SAT)": true
+  },
+  "obligations": {
+    "injective": "distinct DAP identities receive distinct virtual ids",
+    "reversible": "Resolve(Virtualize(x)) returns x exactly",
+    "counter_monotone": "virtual ids strictly increase and never reuse 0",
+    "cross_kind_separated": "equal ids in different kinds do not collide",
+    "sign_safe": "negative int32 ids cannot alias positive ones",
+    "epoch_retired": "a stale handle never names a new object",
+    "dealloc_safe": "revoking one handle cannot disturb another",
+    "server_isolated": "releasing server A cannot change server B handles"
+  }
+}
