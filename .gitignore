@@ -1,0 +1,33 @@
+# Build output
+/bin/
+/dist/
+
+# Go
+*.test
+*.out
+coverage.txt
+
+# Vendored tooling (/bin/ above, ignored). The TLA+ and Apalache jars are large
+# binaries and are re-fetchable; schema/SHA256SUMS pins their checksums, so
+# their absence from history is verifiable rather than a silent trust gap.
+
+# TLC leaves a state directory behind when invoked without -cleanup.
+/states/
+**/states/
+*.fp
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node, for any future web UI
+node_modules/
+
+# Agent and secret material. AGENTS.md forbids committing these.
+.gemini/
+.agents/
+.secrets/
+
+# Temp
+/tmp/
