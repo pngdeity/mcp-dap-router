@@ -1,0 +1,99 @@
+# Architecture
+
+The project is an MCP server that multiplexes one MCP client onto N backend DAP
+(Debug Adapter Protocol) servers. `handoff.md` mandates a Functional Core /
+Imperative Shell split, with the core's correctness carried by formal proof
+rather than by testing. This document records the shape that split actually
+took and the reasoning behind it, so the division is not re-litigated every
+time a new piece of I/O wants to live somewhere convenient.
+
+## The two halves
+
+**Functional Core** (`internal/core`) is pure. Every function takes a state
+value and returns a new state value, plus a description of the effects the
+caller must perform. It performs no I/O, holds no locks, reads no clock, and
+consumes no entropy. Its only import is `errors` and `fmt`.
+
+**Imperative Shell** (`internal/shell`, `internal/contract`) owns everything
+that touches the world: the MCP transport, adapter process supervision, JSON
+decoding, timeouts, and the session table that makes concurrent tool calls safe.
+
+The boundary is enforced mechanically, not by convention.
+`internal/core/purity_test.go` parses every non-test file in the package and
+fails the build if one imports `encoding/json`, `context`, `net`, `os`, `io`,
+`sync`, `time`, `log`, `reflect`, `unsafe`, or any of the other seventeen
+forbidden packages. The check is deliberately vacuous-proof: it fails if it
+finds no files to check.
+
+That check has already caught a real violation. The Tier 2 contract assertion
+was first written inside `internal/core` because that is where the constants it
+checks live; the purity test rejected it for importing `encoding/json`, and it
+moved to `internal/contract`. Decoding JSON is shell work, and the test was
+right.
+
+## Why the purity matters
+
+Purity is load-bearing, not stylistic. It is what makes the Tier 2 obligations
+statable as a closed-form theorem: a function whose only inputs are its
+arguments and whose only output is a value has a domain that can be quantified
+over in Z3. A function that reads a clock or a socket does not, and any proof
+about it would have to model the environment instead of the logic.
+
+The same argument applies to Tier 1. The lifecycle model reasons about state
+transitions among servers, clients, and in-flight requests; if the core could
+mutate shared state behind the model's back, the model would describe a
+different system.
+
+## The three tiers and why they split that way
+
+| Tier | Artefact | Proves | Mechanism |
+| --- | --- | --- | --- |
+| 1 | `spec/lifecycle`, `spec/boundary` | No deadlock or lost-request race when servers crash, hang, or emit events during a client request | TLA+ model checked by TLC |
+| 2 | `verify/z3/id_mapping.py` | The id translation is injective and exactly reversible | Z3 over the full int32 domain |
+| 3 | `internal/protocol/dap`, `internal/shell` | Nothing; exhaustive types carry the obligation | Generated from the official schemas |
+
+The split follows the shape of the risk. Concurrency defects are about
+*interleavings*, so they need a model checker that explores them. Identifier
+defects are about *domains*, so they need an SMT solver that quantifies over
+them. Wire-format defects are about *exhaustiveness*, and that is a job for the
+compiler.
+
+Tier 3 has no proof by mandate, and the generated types are what make that
+acceptable: `internal/protocol/dap/dispatch.gen.go` is a set of exhaustive
+switches, so a DAP command or event the generator does not know about is a
+compile error rather than a runtime surprise.
+
+## Trust boundaries
+
+Three boundaries matter, and each is handled by exactly one tier.
+
+**The MCP client is untrusted.** It supplies virtual ids that may be stale,
+from a dead session, or fabricated. The core answers with a typed error
+(`ErrUnknownID`, `ErrStaleEpoch`, `ErrUnknownServer`) rather than a wrong
+binding, and the distinction between stale and garbage is preserved
+deliberately so the shell can tell the client to re-fetch rather than give up.
+
+**DAP adapters are untrusted and unreliably alive.** They crash, hang, and
+restart with reused ids. The core's epoch mechanism keeps a handle from a dead
+incarnation from silently naming a new object, and the TLA+ models cover the
+crash and hang interleavings.
+
+**The schemas and tool jars are trusted inputs with pinned checksums.**
+`schema/SHA256SUMS` records the hash of each acquired schema and of the vendored
+`bin/tla2tools.jar`; regenerating the types from a tampered schema, or running a
+substituted model checker, would be detected by `sha256sum -c`.
+
+## Session state and the custody defect
+
+One subtlety is worth recording because it is not visible in the type
+signatures. The DAP client is shared across MCP tool handlers, guarded by one
+`sync.Mutex`, and DAP responses are matched to requests by sequence number.
+Because a handler's "I am waiting for sequence q" state lives on the Go call
+stack, the *next* handler cannot see it. A handler that consumes an
+out-of-order response, or discards a sequence without waiting for it, corrupts
+the response-to-request matching for everyone.
+
+This is modelled in `spec/boundary` and is a genuine defect class, distinct
+from the router-level orphans the lifecycle model covers. It is listed in
+`TODO.md` because it is not yet fixed in `internal/shell`, which does not exist
+yet.
