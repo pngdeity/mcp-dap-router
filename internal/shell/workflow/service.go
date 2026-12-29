@@ -47,19 +47,21 @@ type LaunchParams struct {
 	BashBinaryPath  string           `json:"bashBinaryPath,omitempty"`
 	BashAdapterPath string           `json:"bashAdapterPath,omitempty"`
 	NodePath        string           `json:"nodePath,omitempty"`
+	NetCoreDbgPath  string           `json:"netcoredbgPath,omitempty"`
 }
 
 // AttachParams configures attaching to a live process.
 type AttachParams struct {
-	Debugger    string           `json:"debugger,omitempty"`
-	ProcessID   FlexInt          `json:"processId"`
-	Path        string           `json:"path,omitempty"`
-	Breakpoints []BreakpointSpec `json:"breakpoints,omitempty"`
-	StopOnEntry bool             `json:"stopOnEntry,omitempty"`
-	FullContext bool             `json:"fullContext,omitempty"`
-	GDBPath     string           `json:"gdbPath,omitempty"`
-	DelvePath   string           `json:"delvePath,omitempty"`
-	Port        string           `json:"port,omitempty"`
+	Debugger       string           `json:"debugger,omitempty"`
+	ProcessID      FlexInt          `json:"processId"`
+	Path           string           `json:"path,omitempty"`
+	Breakpoints    []BreakpointSpec `json:"breakpoints,omitempty"`
+	StopOnEntry    bool             `json:"stopOnEntry,omitempty"`
+	FullContext    bool             `json:"fullContext,omitempty"`
+	GDBPath        string           `json:"gdbPath,omitempty"`
+	DelvePath      string           `json:"delvePath,omitempty"`
+	Port           string           `json:"port,omitempty"`
+	NetCoreDbgPath string           `json:"netcoredbgPath,omitempty"`
 }
 
 // CoreParams configures post-mortem core dump debugging.
@@ -360,6 +362,7 @@ type BackendConfig struct {
 	BashBinaryPath  string
 	BashAdapterPath string
 	NodePath        string
+	NetCoreDbgPath  string
 }
 
 // BackendFactory constructs an adapter.Backend for a requested session.
@@ -423,8 +426,12 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 			AdapterPath: cfg.BashAdapterPath,
 			NodePath:    cfg.NodePath,
 		}, nil
+	case "dotnet", "netcoredbg", "coreclr", "csharp", "cs":
+		return &adapter.NetCoreDbgBackend{
+			NetCoreDbgPath: cfg.NetCoreDbgPath,
+		}, nil
 	default:
-		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, delve, or bash)", cfg.Debugger)
+		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, delve, bash, or dotnet)", cfg.Debugger)
 	}
 }
 
@@ -462,6 +469,7 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 		BashBinaryPath:  p.BashBinaryPath,
 		BashAdapterPath: p.BashAdapterPath,
 		NodePath:        p.NodePath,
+		NetCoreDbgPath:  p.NetCoreDbgPath,
 	})
 	if err != nil {
 		return nil, err
@@ -482,12 +490,13 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 		return nil, fmt.Errorf("processId must be > 0")
 	}
 	b, err := s.factory(BackendConfig{
-		Debugger:  p.Debugger,
-		Mode:      "attach",
-		ProcessID: p.ProcessID.Int(),
-		GDBPath:   p.GDBPath,
-		DelvePath: p.DelvePath,
-		Port:      p.Port,
+		Debugger:       p.Debugger,
+		Mode:           "attach",
+		ProcessID:      p.ProcessID.Int(),
+		GDBPath:        p.GDBPath,
+		DelvePath:      p.DelvePath,
+		Port:           p.Port,
+		NetCoreDbgPath: p.NetCoreDbgPath,
 	})
 	if err != nil {
 		return nil, err

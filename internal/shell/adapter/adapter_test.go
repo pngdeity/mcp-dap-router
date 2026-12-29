@@ -150,3 +150,45 @@ func TestPipeBackendIdempotentClose(t *testing.T) {
 		t.Fatalf("expected OnClose called once, got %d", closed)
 	}
 }
+
+func TestNetCoreDbgBackendArgsAndResolution(t *testing.T) {
+	b := &NetCoreDbgBackend{}
+	if b.AdapterID() != "coreclr" {
+		t.Fatalf("expected AdapterID coreclr, got %s", b.AdapterID())
+	}
+	if b.LaunchAfterConfiguration() {
+		t.Fatal("expected LaunchAfterConfiguration=false")
+	}
+	if b.CoreRequestType() != "attach" {
+		t.Fatalf("expected CoreRequestType attach, got %s", b.CoreRequestType())
+	}
+	if _, err := b.LaunchArgs("source", "/tmp/Program.cs", false, nil); err == nil {
+		t.Fatal("expected source mode error for .cs file")
+	}
+	args, err := b.LaunchArgs("binary", "/tmp/app/HelloWorld.dll", true, []string{"arg1"})
+	if err != nil {
+		t.Fatalf("LaunchArgs: %v", err)
+	}
+	if args["type"] != "coreclr" || args["program"] != "/tmp/app/HelloWorld.dll" || args["cwd"] != "/tmp/app" || args["stopAtEntry"] != true {
+		t.Fatalf("unexpected LaunchArgs: %#v", args)
+	}
+	if _, err := b.AttachArgs(0, "", false); err == nil {
+		t.Fatal("expected error for invalid pid")
+	}
+	attach, err := b.AttachArgs(1234, "", false)
+	if err != nil || attach["processId"] != 1234 || attach["type"] != "coreclr" {
+		t.Fatalf("unexpected AttachArgs: %#v err=%v", attach, err)
+	}
+	if _, err := b.CoreArgs("/tmp/app/HelloWorld.dll", "/tmp/core"); err == nil {
+		t.Fatal("expected core dump unsupported error")
+	}
+	got, err := ResolveNetCoreDbgPath("/custom/netcoredbg")
+	if err != nil || got != "/custom/netcoredbg" {
+		t.Fatalf("ResolveNetCoreDbgPath explicit: got=%q err=%v", got, err)
+	}
+	t.Setenv("NETCOREDBG_PATH", "/env/netcoredbg")
+	got, err = ResolveNetCoreDbgPath("")
+	if err != nil || got != "/env/netcoredbg" {
+		t.Fatalf("ResolveNetCoreDbgPath env: got=%q err=%v", got, err)
+	}
+}
