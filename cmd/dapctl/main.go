@@ -66,6 +66,7 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
 		"bp":             cmdBP,
 		"set-var":        cmdSetVar,
 		"info":           cmdInfo,
+		"source":         cmdSource,
 		"exception-bp":   cmdExceptionBP,
 		"exception-info": cmdExceptionInfo,
 		"disassemble":    cmdDisassemble,
@@ -106,6 +107,7 @@ commands:
   bp              set line or function breakpoints (pass --functions "" to clear)
   set-var         update a variable inside a virtualized variablesReference
   info            query threads, breakpoints, sources, modules, or capabilities
+  source          fetch source contents for a virtualized sourceReference or path
   exception-bp    configure exception breakpoint filters (capability-gated)
   exception-info  inspect exception details on a stopped thread (capability-gated)
   disassemble     disassemble instructions around a memory reference (capability-gated)
@@ -635,6 +637,7 @@ func cmdBP(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("bp", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
+	sourceRef := fs.Int64("source-ref", 0, "virtual sourceReference for in-memory/generated sources")
 	file := fs.String("file", "", "source file path")
 	linesRaw := fs.String("lines", "", "comma-separated line numbers")
 	funcsRaw := fs.String("functions", "", "comma-separated function names (pass \"\" explicitly to clear)")
@@ -669,13 +672,14 @@ func cmdBP(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	var res workflow.BreakpointsResult
 	if err := daemon.Call(ctx, *sock, "breakpoint", workflow.BreakpointParams{
-		SessionID:    workflow.FlexInt(*session),
-		File:         resolveClientPath(callerCwd(), *file),
-		Lines:        lines,
-		Functions:    funcs,
-		Condition:    *condition,
-		HitCondition: *hitCondition,
-		LogMessage:   *logMessage,
+		SessionID:       workflow.FlexInt(*session),
+		SourceReference: workflow.FlexInt(*sourceRef),
+		File:            resolveClientPath(callerCwd(), *file),
+		Lines:           lines,
+		Functions:       funcs,
+		Condition:       *condition,
+		HitCondition:    *hitCondition,
+		LogMessage:      *logMessage,
 	}, &res); err != nil {
 		return err
 	}
@@ -728,6 +732,34 @@ func cmdInfo(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	return printOut(stdout, *asJSON, res, res["message"])
+}
+
+func cmdSource(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("source", stderr)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	sourceRef := fs.Int64("source-ref", 0, "virtual sourceReference handle")
+	path := fs.String("path", "", "optional source path")
+	startLine := fs.Int("start-line", 0, "optional 1-based start line")
+	lineCount := fs.Int("line-count", 0, "optional maximum number of lines to return")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
+	var res workflow.SourceResult
+	if err := daemon.Call(ctx, *sock, "source", workflow.SourceParams{
+		SessionID:       workflow.FlexInt(*session),
+		SourceReference: workflow.FlexInt(*sourceRef),
+		Path:            resolveClientPath(callerCwd(), *path),
+		StartLine:       workflow.FlexInt(*startLine),
+		LineCount:       workflow.FlexInt(*lineCount),
+	}, &res); err != nil {
+		return err
+	}
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
 func cmdExceptionBP(ctx context.Context, args []string, stdout, stderr io.Writer) error {

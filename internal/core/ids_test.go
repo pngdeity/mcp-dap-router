@@ -22,7 +22,7 @@ func TestVirtualizeIsInjectable(t *testing.T) {
 	}
 
 	seen := map[VirtualID]Binding{}
-	kinds := []IDKind{KindThread, KindFrame, KindVariable, KindBreakpoint}
+	kinds := []IDKind{KindThread, KindFrame, KindVariable, KindBreakpoint, KindSource}
 	daps := []DAPID{1, 2, 3, -1, math.MinInt32, math.MaxInt32, 0}
 
 	for _, kind := range kinds {
@@ -67,7 +67,7 @@ func TestRoundTripIsExact(t *testing.T) {
 		kind IDKind
 		dap  DAPID
 	}{
-		{KindThread, 1}, {KindFrame, 1}, {KindVariable, 1}, {KindBreakpoint, 1},
+		{KindThread, 1}, {KindFrame, 1}, {KindVariable, 1}, {KindBreakpoint, 1}, {KindSource, 1},
 		{KindVariable, -1}, {KindVariable, math.MinInt32}, {KindThread, math.MaxInt32},
 	}
 	for _, c := range cases {
@@ -128,7 +128,7 @@ func TestKindsDoNotShareANamespace(t *testing.T) {
 		t.Fatalf("AllocServer: %v", err)
 	}
 	seen := map[VirtualID]IDKind{}
-	for _, k := range []IDKind{KindThread, KindFrame, KindVariable, KindBreakpoint} {
+	for _, k := range []IDKind{KindThread, KindFrame, KindVariable, KindBreakpoint, KindSource} {
 		v, err := tb.Virtualize(s, e, k, 3)
 		if err != nil {
 			t.Fatalf("Virtualize: %v", err)
@@ -270,7 +270,7 @@ func TestZeroIsNeverIssued(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AllocServer: %v", err)
 	}
-	for _, k := range []IDKind{KindThread, KindFrame, KindVariable, KindBreakpoint} {
+	for _, k := range []IDKind{KindThread, KindFrame, KindVariable, KindBreakpoint, KindSource} {
 		for _, d := range []DAPID{0, 1, -1} {
 			v, err := tb.Virtualize(s, e, k, d)
 			if err != nil {
@@ -386,9 +386,11 @@ func TestTombstoneKindsSelectiveAndFreshReallocation(t *testing.T) {
 	}
 	thA, _ := tb.Virtualize(sA, eA, KindThread, 1)
 	bpA, _ := tb.Virtualize(sA, eA, KindBreakpoint, 1)
+	srcA, _ := tb.Virtualize(sA, eA, KindSource, 1)
 	frA, _ := tb.Virtualize(sA, eA, KindFrame, 0)
 	varA, _ := tb.Virtualize(sA, eA, KindVariable, 7)
 	frB, _ := tb.Virtualize(sB, eB, KindFrame, 0)
+	srcB, _ := tb.Virtualize(sB, eB, KindSource, 1)
 
 	if err := tb.TombstoneKinds(sA, KindFrame, KindVariable); err != nil {
 		t.Fatalf("TombstoneKinds: %v", err)
@@ -405,8 +407,14 @@ func TestTombstoneKindsSelectiveAndFreshReallocation(t *testing.T) {
 	if _, err := tb.Resolve(bpA); err != nil {
 		t.Fatalf("breakpoint handle unexpectedly invalidated: %v", err)
 	}
+	if _, err := tb.Resolve(srcA); err != nil {
+		t.Fatalf("source handle unexpectedly invalidated by frame/variable tombstone: %v", err)
+	}
 	if _, err := tb.Resolve(frB); err != nil {
 		t.Fatalf("other server frame handle unexpectedly invalidated: %v", err)
+	}
+	if _, err := tb.Resolve(srcB); err != nil {
+		t.Fatalf("other server source handle unexpectedly invalidated: %v", err)
 	}
 	freshFrA, err := tb.Virtualize(sA, eA, KindFrame, 0)
 	if err != nil {
@@ -414,5 +422,37 @@ func TestTombstoneKindsSelectiveAndFreshReallocation(t *testing.T) {
 	}
 	if freshFrA == frA {
 		t.Fatalf("re-virtualizing DAP frame 0 reused tombstoned handle %d", frA)
+	}
+
+	if err := tb.TombstoneKinds(sA, KindSource); err != nil {
+		t.Fatalf("TombstoneKinds(KindSource): %v", err)
+	}
+	if _, err := tb.Resolve(srcA); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("Resolve(tombstoned source) = %v, want ErrStaleEpoch", err)
+	}
+	if _, err := tb.Resolve(thA); err != nil {
+		t.Fatalf("thread handle unexpectedly invalidated by source tombstone: %v", err)
+	}
+	if _, err := tb.Resolve(bpA); err != nil {
+		t.Fatalf("breakpoint handle unexpectedly invalidated by source tombstone: %v", err)
+	}
+	if _, err := tb.Resolve(srcB); err != nil {
+		t.Fatalf("other server source handle unexpectedly invalidated by source tombstone: %v", err)
+	}
+	freshSrcA, err := tb.Virtualize(sA, eA, KindSource, 1)
+	if err != nil {
+		t.Fatalf("re-virtualize source 1: %v", err)
+	}
+	if freshSrcA == srcA {
+		t.Fatalf("re-virtualizing DAP source 1 reused tombstoned handle %d", srcA)
+	}
+}
+
+func TestKindSourceMetadata(t *testing.T) {
+	if got := KindSource.String(); got != "source" {
+		t.Fatalf("KindSource.String() = %q, want %q", got, "source")
+	}
+	if KindCount != 5 {
+		t.Fatalf("KindCount = %d, want 5", KindCount)
 	}
 }

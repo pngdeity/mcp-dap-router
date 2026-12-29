@@ -135,16 +135,19 @@ type EvaluateParams struct {
 }
 
 // BreakpointParams sets line or function breakpoints (replacing per-file or
-// function list per DAP semantics, tracked per session).
+// function list per DAP semantics, tracked per session). When SourceReference
+// is set, breakpoints are applied against that session-scoped virtual source
+// handle and are not persisted across Restart.
 type BreakpointParams struct {
-	SessionID    FlexInt          `json:"sessionId"`
-	File         string           `json:"file,omitempty"`
-	Lines        []int            `json:"lines,omitempty"`
-	Functions    []string         `json:"functions,omitzero"`
-	Breakpoints  []BreakpointSpec `json:"breakpoints,omitempty"`
-	Condition    string           `json:"condition,omitempty"`
-	HitCondition string           `json:"hitCondition,omitempty"`
-	LogMessage   string           `json:"logMessage,omitempty"`
+	SessionID       FlexInt          `json:"sessionId"`
+	SourceReference FlexInt          `json:"sourceReference,omitempty"`
+	File            string           `json:"file,omitempty"`
+	Lines           []int            `json:"lines,omitempty"`
+	Functions       []string         `json:"functions,omitzero"`
+	Breakpoints     []BreakpointSpec `json:"breakpoints,omitempty"`
+	Condition       string           `json:"condition,omitempty"`
+	HitCondition    string           `json:"hitCondition,omitempty"`
+	LogMessage      string           `json:"logMessage,omitempty"`
 }
 
 // SetVariableParams mutates a variable inside a virtualized variable container.
@@ -172,6 +175,7 @@ type FrameView struct {
 	ID                          core.VirtualID `json:"id"`
 	Name                        string         `json:"name"`
 	File                        string         `json:"file,omitempty"`
+	SourceReference             core.VirtualID `json:"sourceReference,omitempty"`
 	Line                        int64          `json:"line"`
 	Column                      int64          `json:"column"`
 	Subtle                      bool           `json:"subtle,omitempty"`
@@ -223,11 +227,19 @@ func (c *ContextResult) FormatText() string {
 			if f.Subtle {
 				note = " (runtime)"
 			}
-			fmt.Fprintf(&b, "  [frame %d] %s%s%s\n", f.ID, f.Name, loc, note)
+			srcTag := ""
+			if f.SourceReference != 0 {
+				srcTag = fmt.Sprintf(" [src %d]", f.SourceReference)
+			}
+			fmt.Fprintf(&b, "  [frame %d] %s%s%s%s\n", f.ID, f.Name, loc, srcTag, note)
 		}
 		for _, f := range c.Frames {
 			if len(f.Snippet) > 0 {
-				fmt.Fprintf(&b, "\nSource (%s:%d):\n", f.File, f.Line)
+				header := f.File
+				if header == "" && f.SourceReference != 0 {
+					header = fmt.Sprintf("[src %d]", f.SourceReference)
+				}
+				fmt.Fprintf(&b, "\nSource (%s:%d):\n", header, f.Line)
 				for _, sl := range f.Snippet {
 					fmt.Fprintf(&b, "  %s\n", sl)
 				}
@@ -317,6 +329,9 @@ func (s *StopResult) FormatText() string {
 			if s.TopFrame.File != "" {
 				fmt.Fprintf(&b, " (%s:%d)", s.TopFrame.File, s.TopFrame.Line)
 			}
+			if s.TopFrame.SourceReference != 0 {
+				fmt.Fprintf(&b, " [src %d]", s.TopFrame.SourceReference)
+			}
 			if len(s.TopFrame.Snippet) > 0 {
 				b.WriteString("\nSource:\n")
 				for _, sl := range s.TopFrame.Snippet {
@@ -360,10 +375,11 @@ func (e *EvaluateResult) FormatText() string {
 
 // BreakpointView holds one verified breakpoint with its VirtualID.
 type BreakpointView struct {
-	ID       core.VirtualID `json:"id,omitempty"`
-	Verified bool           `json:"verified"`
-	Line     int64          `json:"line,omitempty"`
-	Message  string         `json:"message,omitempty"`
+	ID              core.VirtualID `json:"id,omitempty"`
+	Verified        bool           `json:"verified"`
+	Line            int64          `json:"line,omitempty"`
+	SourceReference core.VirtualID `json:"sourceReference,omitempty"`
+	Message         string         `json:"message,omitempty"`
 }
 
 // BreakpointsResult reports updated breakpoints.
@@ -382,6 +398,9 @@ func (br *BreakpointsResult) FormatText() string {
 			status = "verified"
 		}
 		fmt.Fprintf(&b, "\n  [bp %d] line %d (%s)", bp.ID, bp.Line, status)
+		if bp.SourceReference != 0 {
+			fmt.Fprintf(&b, " [src %d]", bp.SourceReference)
+		}
 		if bp.Message != "" {
 			fmt.Fprintf(&b, ": %s", bp.Message)
 		}
@@ -462,12 +481,13 @@ type DisassembleParams struct {
 
 // InstructionView holds one disassembled instruction.
 type InstructionView struct {
-	Address     string `json:"address"`
-	Bytes       string `json:"bytes,omitempty"`
-	Instruction string `json:"instruction"`
-	Symbol      string `json:"symbol,omitempty"`
-	File        string `json:"file,omitempty"`
-	Line        int64  `json:"line,omitempty"`
+	Address         string         `json:"address"`
+	Bytes           string         `json:"bytes,omitempty"`
+	Instruction     string         `json:"instruction"`
+	Symbol          string         `json:"symbol,omitempty"`
+	File            string         `json:"file,omitempty"`
+	SourceReference core.VirtualID `json:"sourceReference,omitempty"`
+	Line            int64          `json:"line,omitempty"`
 }
 
 // DisassembleResult holds disassembled instructions for a session.
@@ -488,6 +508,60 @@ func (r *DisassembleResult) FormatText() string {
 			loc = fmt.Sprintf(" (%s:%d)", ins.File, ins.Line)
 		}
 		fmt.Fprintf(&b, "\n  %s: %s%s", ins.Address, ins.Instruction, loc)
+	}
+	return b.String()
+}
+
+// SourceParams requests source contents via DAP `source` for a virtualized
+// sourceReference handle and/or source path, optionally windowed by line range.
+type SourceParams struct {
+	SessionID       FlexInt `json:"sessionId"`
+	SourceReference FlexInt `json:"sourceReference,omitempty"`
+	Path            string  `json:"path,omitempty"`
+	StartLine       FlexInt `json:"startLine,omitempty"`
+	LineCount       FlexInt `json:"lineCount,omitempty"`
+}
+
+// SourceResult holds line-numbered source text returned by DAP `source`.
+type SourceResult struct {
+	SessionID       core.ServerID  `json:"sessionId"`
+	SourceReference core.VirtualID `json:"sourceReference,omitempty"`
+	Path            string         `json:"path,omitempty"`
+	MimeType        string         `json:"mimeType,omitempty"`
+	Content         string         `json:"content"`
+	StartLine       int            `json:"startLine,omitempty"`
+	EndLine         int            `json:"endLine,omitempty"`
+	TotalLines      int            `json:"totalLines"`
+	Truncated       bool           `json:"truncated,omitempty"`
+}
+
+// FormatText renders SourceResult with 1-based line numbers.
+func (r *SourceResult) FormatText() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session %d source", r.SessionID)
+	if r.SourceReference != 0 {
+		fmt.Fprintf(&b, " [src %d]", r.SourceReference)
+	}
+	if r.Path != "" {
+		fmt.Fprintf(&b, " (%s)", r.Path)
+	}
+	if r.MimeType != "" {
+		fmt.Fprintf(&b, " [%s]", r.MimeType)
+	}
+	if r.TotalLines > 0 && r.StartLine > 0 && r.EndLine >= r.StartLine {
+		fmt.Fprintf(&b, " lines %d-%d of %d", r.StartLine, r.EndLine, r.TotalLines)
+	} else {
+		fmt.Fprintf(&b, " (%d lines)", r.TotalLines)
+	}
+	if r.Truncated {
+		b.WriteString(" (truncated)")
+	}
+	b.WriteByte(':')
+	if r.Content != "" && r.StartLine > 0 {
+		lines := strings.Split(r.Content, "\n")
+		for i, ln := range lines {
+			fmt.Fprintf(&b, "\n  %d: %s", r.StartLine+i, ln)
+		}
 	}
 	return b.String()
 }
@@ -1718,6 +1792,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 			} else {
 				fv.File = f.Source.Name
 			}
+			fv.SourceReference = s.virtualizeSourceRef(sid, f.Source)
 		}
 		res.Frames = append(res.Frames, fv)
 		if i == 0 && !haveTarget {
@@ -1738,12 +1813,12 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 		haveTarget = true
 		for i := range res.Frames {
 			if res.Frames[i].ID == core.VirtualID(p.FrameID.Int64()) {
-				res.Frames[i].Snippet = readSourceSnippet(res.Frames[i].File, res.Frames[i].Line, 3)
+				res.Frames[i].Snippet = s.frameSnippet(ctx, sid, res.Frames[i])
 				break
 			}
 		}
 	} else if len(res.Frames) > 0 {
-		res.Frames[0].Snippet = readSourceSnippet(res.Frames[0].File, res.Frames[0].Line, 3)
+		res.Frames[0].Snippet = s.frameSnippet(ctx, sid, res.Frames[0])
 	}
 
 	// Skip scopes/variables when only 1 frame was requested for compact summary.
@@ -1758,9 +1833,194 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 }
 
 const (
-	maxSnippetFileBytes = 2 << 20
-	maxSnippetLineLen   = 200
+	maxSnippetFileBytes   = 2 << 20
+	maxSnippetLineLen     = 200
+	maxSourceContentBytes = 256 * 1024
 )
+
+func (s *Service) virtualizeSourceRef(sid core.ServerID, src *dap.Source) core.VirtualID {
+	if src == nil || src.SourceReference == nil || *src.SourceReference <= 0 {
+		return 0
+	}
+	vid, err := s.router.Virtualize(sid, core.KindSource, core.DAPID(*src.SourceReference))
+	if err != nil {
+		return 0
+	}
+	return vid
+}
+
+func normalizeSourceLines(content string) []string {
+	if content == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	lines := strings.Split(norm, "\n")
+	if len(lines) > 1 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func sliceSourceContent(content string, startLine, lineCount int) (sliced string, outStart, outEnd, total int, truncated bool) {
+	lines := normalizeSourceLines(content)
+	total = len(lines)
+	if total == 0 {
+		return "", 0, 0, 0, false
+	}
+	startIdx := 0
+	if startLine > 1 {
+		startIdx = startLine - 1
+	}
+	if startIdx >= total {
+		return "", 0, 0, total, true
+	}
+	endIdx := total
+	if lineCount > 0 && startIdx+lineCount < endIdx {
+		endIdx = startIdx + lineCount
+		truncated = true
+	}
+	if startIdx > 0 {
+		truncated = true
+	}
+
+	var b strings.Builder
+	actualEnd := startIdx
+	for i := startIdx; i < endIdx; i++ {
+		sep := 0
+		if b.Len() > 0 {
+			sep = 1
+		}
+		if b.Len() > 0 && b.Len()+sep+len(lines[i]) > maxSourceContentBytes {
+			truncated = true
+			break
+		}
+		if sep > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(lines[i])
+		actualEnd = i + 1
+	}
+	if actualEnd == startIdx {
+		return "", 0, 0, total, true
+	}
+	return b.String(), startIdx + 1, actualEnd, total, truncated
+}
+
+func sliceSourceSnippet(content string, line int64, radius int) []string {
+	if content == "" || line <= 0 || radius < 0 {
+		return nil
+	}
+	lines := normalizeSourceLines(content)
+	if len(lines) == 0 {
+		return nil
+	}
+	start := line - int64(radius)
+	if start < 1 {
+		start = 1
+	}
+	end := line + int64(radius)
+	if end > int64(len(lines)) {
+		end = int64(len(lines))
+	}
+	var out []string
+	for cur := start; cur <= end; cur++ {
+		text := lines[cur-1]
+		if len(text) > maxSnippetLineLen {
+			text = text[:maxSnippetLineLen] + "..."
+		}
+		marker := "  "
+		if cur == line {
+			marker = "> "
+		}
+		out = append(out, fmt.Sprintf("%s%d: %s", marker, cur, text))
+	}
+	return out
+}
+
+func (s *Service) frameSnippet(ctx context.Context, sid core.ServerID, fv FrameView) []string {
+	if fv.SourceReference != 0 {
+		if b, err := s.router.Resolve(fv.SourceReference, core.KindSource); err == nil && b.Server == sid {
+			rawRef := int32(b.DAP)
+			args := dap.SourceArguments{
+				SourceReference: rawRef,
+				Source: &dap.Source{
+					SourceReference: &rawRef,
+					Path:            fv.File,
+				},
+			}
+			if resp, cerr := s.router.Call(ctx, sid, string(dap.CommandSourceRequest), args); cerr == nil {
+				if body, derr := dapwire.DecodeBody[dap.SourceResponseBody](resp.Envelope); derr == nil {
+					if snip := sliceSourceSnippet(body.Content, fv.Line, 3); len(snip) > 0 {
+						return snip
+					}
+				}
+			}
+		}
+	}
+	return readSourceSnippet(fv.File, fv.Line, 3)
+}
+
+// Source fetches source content via DAP `source` for a virtualized
+// sourceReference handle and/or source path.
+func (s *Service) Source(ctx context.Context, p SourceParams) (*SourceResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	refVID := core.VirtualID(p.SourceReference.Int64())
+	if refVID < 0 {
+		return nil, fmt.Errorf("%w: %d", core.ErrUnknownID, refVID)
+	}
+	var args dap.SourceArguments
+	if refVID > 0 {
+		b, err := s.router.Resolve(refVID, core.KindSource)
+		if err != nil {
+			return nil, err
+		}
+		if b.Server != sid {
+			return nil, fmt.Errorf("source handle %d belongs to session %d, not %d", refVID, b.Server, sid)
+		}
+		rawRef := int32(b.DAP)
+		args = dap.SourceArguments{
+			SourceReference: rawRef,
+			Source: &dap.Source{
+				SourceReference: &rawRef,
+				Path:            p.Path,
+			},
+		}
+	} else {
+		if p.Path == "" {
+			return nil, fmt.Errorf("sourceReference > 0 or path is required for source request")
+		}
+		args = dap.SourceArguments{
+			SourceReference: 0,
+			Source:          &dap.Source{Path: p.Path},
+		}
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandSourceRequest), args)
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.SourceResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	content, startLine, endLine, totalLines, truncated := sliceSourceContent(body.Content, p.StartLine.Int(), p.LineCount.Int())
+	return &SourceResult{
+		SessionID:       sid,
+		SourceReference: refVID,
+		Path:            p.Path,
+		MimeType:        body.MimeType,
+		Content:         content,
+		StartLine:       startLine,
+		EndLine:         endLine,
+		TotalLines:      totalLines,
+		Truncated:       truncated,
+	}, nil
+}
 
 func readSourceSnippet(path string, line int64, radius int) []string {
 	if path == "" || line <= 0 || radius < 0 {
@@ -2076,7 +2336,11 @@ func collectBreakpointSpecs(p BreakpointParams) (map[string][]BreakpointSpec, []
 func (s *Service) virtualizeBreakpointViews(sid core.ServerID, bps []dap.Breakpoint) []BreakpointView {
 	out := make([]BreakpointView, 0, len(bps))
 	for _, bp := range bps {
-		bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
+		bv := BreakpointView{
+			Verified:        bp.Verified,
+			Message:         bp.Message,
+			SourceReference: s.virtualizeSourceRef(sid, bp.Source),
+		}
 		if bp.Line != nil {
 			bv.Line = *bp.Line
 		}
@@ -2090,8 +2354,68 @@ func (s *Service) virtualizeBreakpointViews(sid core.ServerID, bps []dap.Breakpo
 	return out
 }
 
+func (s *Service) setSourceRefBreakpoints(ctx context.Context, sid core.ServerID, caps dap.Capabilities, p BreakpointParams) ([]BreakpointView, error) {
+	refVID := core.VirtualID(p.SourceReference.Int64())
+	if refVID < 0 {
+		return nil, fmt.Errorf("%w: %d", core.ErrUnknownID, refVID)
+	}
+	b, err := s.router.Resolve(refVID, core.KindSource)
+	if err != nil {
+		return nil, err
+	}
+	if b.Server != sid {
+		return nil, fmt.Errorf("source handle %d belongs to session %d, not %d", refVID, b.Server, sid)
+	}
+	var specs []BreakpointSpec
+	for _, ln := range p.Lines {
+		specs = append(specs, BreakpointSpec{
+			File:         p.File,
+			Line:         FlexInt(ln),
+			Condition:    p.Condition,
+			HitCondition: p.HitCondition,
+			LogMessage:   p.LogMessage,
+		})
+	}
+	for _, sp := range p.Breakpoints {
+		if sp.Line.Int() > 0 {
+			specs = append(specs, sp)
+		}
+	}
+	if err := validateBreakpointCaps(sid, caps, specs); err != nil {
+		return nil, err
+	}
+	bps := make([]dap.SourceBreakpoint, 0, len(specs))
+	for _, sp := range specs {
+		bps = append(bps, dap.SourceBreakpoint{
+			Line:         sp.Line.Int64(),
+			Condition:    sp.Condition,
+			HitCondition: sp.HitCondition,
+			LogMessage:   sp.LogMessage,
+		})
+	}
+	rawRef := int32(b.DAP)
+	src := dap.Source{SourceReference: &rawRef, Path: p.File}
+	if p.File != "" {
+		src.Name = filepath.Base(p.File)
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandSetBreakpointsRequest), dap.SetBreakpointsArguments{
+		Source:      src,
+		Breakpoints: bps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.SetBreakpointsResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	// Do not persist into m.lineBPs: DAP sourceReference values are session-scoped
+	// and cannot be replayed across Restart.
+	return s.virtualizeBreakpointViews(sid, body.Breakpoints), nil
+}
+
 // SetBreakpoints sets line breakpoints (including conditional, hit-count, and
-// logpoint specs) and/or function breakpoints.
+// logpoint specs), virtual sourceReference breakpoints, and/or function breakpoints.
 func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*BreakpointsResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
@@ -2103,6 +2427,15 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 	if err != nil {
 		return nil, err
 	}
+	out := &BreakpointsResult{SessionID: sid}
+	if p.SourceReference != 0 {
+		views, err := s.setSourceRefBreakpoints(ctx, sid, caps, p)
+		if err != nil {
+			return nil, err
+		}
+		out.Breakpoints = views
+		return out, nil
+	}
 	byFile, funcs, hasFuncs := collectBreakpointSpecs(p)
 	for _, specs := range byFile {
 		if err := validateBreakpointCaps(sid, caps, specs); err != nil {
@@ -2113,7 +2446,6 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 		return nil, err
 	}
 
-	out := &BreakpointsResult{SessionID: sid}
 	for file, specs := range byFile {
 		bps := make([]dap.SourceBreakpoint, 0, len(specs))
 		for _, sp := range specs {
@@ -2272,10 +2604,14 @@ func (s *Service) Info(ctx context.Context, p InfoParams) (string, error) {
 		var b strings.Builder
 		fmt.Fprintf(&b, "Loaded sources (%d):", len(body.Sources))
 		for _, src := range body.Sources {
-			if src.Path != "" {
-				fmt.Fprintf(&b, "\n  %s", src.Path)
+			label := src.Path
+			if label == "" {
+				label = src.Name
+			}
+			if vid := s.virtualizeSourceRef(sid, &src); vid != 0 {
+				fmt.Fprintf(&b, "\n  [src %d] %s", vid, label)
 			} else {
-				fmt.Fprintf(&b, "\n  %s", src.Name)
+				fmt.Fprintf(&b, "\n  %s", label)
 			}
 		}
 		return b.String(), nil
@@ -2368,18 +2704,7 @@ func (s *Service) SetExceptionBreakpoints(ctx context.Context, p ExceptionBreakp
 	if len(resp.Envelope.Body) > 0 {
 		body, derr := dapwire.DecodeBody[dap.SetExceptionBreakpointsResponseBody](resp.Envelope)
 		if derr == nil {
-			for _, bp := range body.Breakpoints {
-				bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
-				if bp.Line != nil {
-					bv.Line = *bp.Line
-				}
-				if bp.ID != nil {
-					if vid, verr := s.router.Virtualize(sid, core.KindBreakpoint, core.DAPID(*bp.ID)); verr == nil {
-						bv.ID = vid
-					}
-				}
-				out.Breakpoints = append(out.Breakpoints, bv)
-			}
+			out.Breakpoints = s.virtualizeBreakpointViews(sid, body.Breakpoints)
 		}
 	}
 	return out, nil
@@ -2487,6 +2812,7 @@ func (s *Service) Disassemble(ctx context.Context, p DisassembleParams) (*Disass
 			} else {
 				iv.File = ins.Location.Name
 			}
+			iv.SourceReference = s.virtualizeSourceRef(sid, ins.Location)
 		}
 		out.Instructions = append(out.Instructions, iv)
 	}

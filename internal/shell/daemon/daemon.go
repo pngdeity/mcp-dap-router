@@ -287,64 +287,104 @@ func rpcCall[P any, R any](ctx context.Context, raw json.RawMessage, fn func(con
 }
 
 func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, *RPCError) {
+	if res, rpcErr, ok := s.dispatchLifecycle(ctx, method, raw); ok {
+		return res, rpcErr
+	}
+	if res, rpcErr, ok := s.dispatchInspect(ctx, method, raw); ok {
+		return res, rpcErr
+	}
+	return nil, &RPCError{Code: -32601, Message: fmt.Sprintf("unknown method %q", method)}
+}
+
+func (s *Server) dispatchLifecycle(ctx context.Context, method string, raw json.RawMessage) (any, *RPCError, bool) {
 	switch method {
 	case "ping":
-		return map[string]string{"status": "ok"}, nil
+		return map[string]string{"status": "ok"}, nil, true
 	case "shutdown":
-		return map[string]string{"status": "shutting_down"}, nil
+		return map[string]string{"status": "shutting_down"}, nil, true
 	case "sessions":
-		return s.svc.ListSessions(), nil
+		return s.svc.ListSessions(), nil, true
 	case "launch":
-		return rpcCall(ctx, raw, s.svc.Launch)
+		res, err := rpcCall(ctx, raw, s.svc.Launch)
+		return res, err, true
 	case "attach":
-		return rpcCall(ctx, raw, s.svc.Attach)
+		res, err := rpcCall(ctx, raw, s.svc.Attach)
+		return res, err, true
 	case "core":
-		return rpcCall(ctx, raw, s.svc.Core)
-	case "context":
-		return rpcCall(ctx, raw, s.svc.Context)
-	case "variables":
-		return rpcCall(ctx, raw, s.svc.Variables)
+		res, err := rpcCall(ctx, raw, s.svc.Core)
+		return res, err, true
 	case "step":
-		return rpcCall(ctx, raw, s.svc.Step)
+		res, err := rpcCall(ctx, raw, s.svc.Step)
+		return res, err, true
 	case "continue":
-		return rpcCall(ctx, raw, s.svc.Continue)
+		res, err := rpcCall(ctx, raw, s.svc.Continue)
+		return res, err, true
 	case "pause":
-		return rpcCall(ctx, raw, func(c context.Context, p workflow.PauseParams) (map[string]string, error) {
+		res, err := rpcCall(ctx, raw, func(c context.Context, p workflow.PauseParams) (map[string]string, error) {
 			msg, err := s.svc.Pause(c, p)
 			return map[string]string{"message": msg}, err
 		})
-	case "evaluate":
-		return rpcCall(ctx, raw, s.svc.Evaluate)
-	case "breakpoint":
-		return rpcCall(ctx, raw, s.svc.SetBreakpoints)
-	case "set_variable":
-		return rpcCall(ctx, raw, s.svc.SetVariable)
-	case "info":
-		return rpcCall(ctx, raw, func(c context.Context, p workflow.InfoParams) (map[string]string, error) {
-			msg, err := s.svc.Info(c, p)
-			return map[string]string{"message": msg}, err
-		})
-	case "exception_breakpoints":
-		return rpcCall(ctx, raw, s.svc.SetExceptionBreakpoints)
-	case "exception_info":
-		return rpcCall(ctx, raw, s.svc.ExceptionInfo)
-	case "disassemble":
-		return rpcCall(ctx, raw, s.svc.Disassemble)
-	case "data_breakpoint_info":
-		return rpcCall(ctx, raw, s.svc.DataBreakpointInfo)
-	case "data_breakpoints":
-		return rpcCall(ctx, raw, s.svc.SetDataBreakpoints)
-	case "read_memory":
-		return rpcCall(ctx, raw, s.svc.ReadMemory)
+		return res, err, true
 	case "restart":
-		return rpcCall(ctx, raw, s.svc.Restart)
+		res, err := rpcCall(ctx, raw, s.svc.Restart)
+		return res, err, true
 	case "stop":
-		return rpcCall(ctx, raw, func(c context.Context, p workflow.StopParams) (map[string]string, error) {
+		res, err := rpcCall(ctx, raw, func(c context.Context, p workflow.StopParams) (map[string]string, error) {
 			msg, err := s.svc.Stop(c, p)
 			return map[string]string{"message": msg}, err
 		})
+		return res, err, true
 	default:
-		return nil, &RPCError{Code: -32601, Message: fmt.Sprintf("unknown method %q", method)}
+		return nil, nil, false
+	}
+}
+
+func (s *Server) dispatchInspect(ctx context.Context, method string, raw json.RawMessage) (any, *RPCError, bool) {
+	switch method {
+	case "context":
+		res, err := rpcCall(ctx, raw, s.svc.Context)
+		return res, err, true
+	case "variables":
+		res, err := rpcCall(ctx, raw, s.svc.Variables)
+		return res, err, true
+	case "evaluate":
+		res, err := rpcCall(ctx, raw, s.svc.Evaluate)
+		return res, err, true
+	case "breakpoint":
+		res, err := rpcCall(ctx, raw, s.svc.SetBreakpoints)
+		return res, err, true
+	case "set_variable":
+		res, err := rpcCall(ctx, raw, s.svc.SetVariable)
+		return res, err, true
+	case "info":
+		res, err := rpcCall(ctx, raw, func(c context.Context, p workflow.InfoParams) (map[string]string, error) {
+			msg, err := s.svc.Info(c, p)
+			return map[string]string{"message": msg}, err
+		})
+		return res, err, true
+	case "source":
+		res, err := rpcCall(ctx, raw, s.svc.Source)
+		return res, err, true
+	case "exception_breakpoints":
+		res, err := rpcCall(ctx, raw, s.svc.SetExceptionBreakpoints)
+		return res, err, true
+	case "exception_info":
+		res, err := rpcCall(ctx, raw, s.svc.ExceptionInfo)
+		return res, err, true
+	case "disassemble":
+		res, err := rpcCall(ctx, raw, s.svc.Disassemble)
+		return res, err, true
+	case "data_breakpoint_info":
+		res, err := rpcCall(ctx, raw, s.svc.DataBreakpointInfo)
+		return res, err, true
+	case "data_breakpoints":
+		res, err := rpcCall(ctx, raw, s.svc.SetDataBreakpoints)
+		return res, err, true
+	case "read_memory":
+		res, err := rpcCall(ctx, raw, s.svc.ReadMemory)
+		return res, err, true
+	default:
+		return nil, nil, false
 	}
 }
 

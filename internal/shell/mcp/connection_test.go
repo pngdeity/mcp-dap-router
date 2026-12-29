@@ -130,7 +130,7 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 	wantTools := []string{
 		"debug_launch", "debug_attach", "debug_core", "debug_sessions",
 		"debug_context", "debug_variables", "debug_step", "debug_continue", "debug_pause",
-		"debug_evaluate", "debug_breakpoint", "debug_set_variable", "debug_info",
+		"debug_evaluate", "debug_breakpoint", "debug_set_variable", "debug_info", "debug_source",
 		"debug_exception_breakpoints", "debug_exception_info", "debug_disassemble",
 		"debug_data_breakpoint_info", "debug_data_breakpoints", "debug_read_memory",
 		"debug_restart", "debug_stop",
@@ -416,12 +416,13 @@ func TestMCPMultiClientSessionIsolation(t *testing.T) {
 		t.Fatalf("expected clientB to see no sessions, got %#v", sessB.Content[0])
 	}
 
-	// Client B must be rejected on debug_context and debug_stop for session 1.
+	// Client B must be rejected on debug_context, debug_source, and debug_stop for session 1.
 	for _, tc := range []struct {
 		name string
 		args map[string]any
 	}{
 		{"debug_context", map[string]any{"sessionId": 1}},
+		{"debug_source", map[string]any{"sessionId": 1, "path": "/tmp/fake.c"}},
 		{"debug_stop", map[string]any{"sessionId": 1}},
 	} {
 		res, err := csB.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})

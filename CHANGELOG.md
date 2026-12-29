@@ -11,6 +11,14 @@
 
 ### Added
 
+- DAP `source` request support backed by a 5th session-scoped `core.IDKind`
+  (`KindSource`, `core.KindCount = 5`) re-proved in Tier 2 Z3 (`22/22` checks)
+  and regenerated into `core.json`: virtualizes `Source.SourceReference`
+  across router event sanitization, frames, breakpoints, disassembly locations,
+  and `loadedSources`; auto-populates virtual frame snippets via DAP `source`;
+  supports windowed `debug_source` / `dapctl source` (22 MCP tools) and
+  non-persisted `bp --source-ref`; covered by unit tests and live
+  `vscode-js-debug` `vm.runInNewContext` E2E tests.
 - LLDB (`lldb-dap`), Python (`debugpy`), and Node.js/TypeScript
   (`vscode-js-debug`) backends with optional `ChildBackendProvider` and
   `DelegatingBackend` adapter contracts, live E2E tests (including LLDB

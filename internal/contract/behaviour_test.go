@@ -142,6 +142,7 @@ func TestProvedBehavioursAreReal(t *testing.T) {
 		b, epochB := newServer(t, tbl)
 		threadA, _ := tbl.Virtualize(a, epochA, core.KindThread, 1)
 		frameA, _ := tbl.Virtualize(a, epochA, core.KindFrame, 0)
+		sourceA, _ := tbl.Virtualize(a, epochA, core.KindSource, 1)
 		frameB, _ := tbl.Virtualize(b, epochB, core.KindFrame, 0)
 		if err := tbl.TombstoneKinds(a, core.KindFrame); err != nil {
 			t.Fatalf("TombstoneKinds: %v", err)
@@ -152,8 +153,43 @@ func TestProvedBehavioursAreReal(t *testing.T) {
 		if _, err := tbl.Resolve(threadA); err != nil {
 			t.Errorf("thread handle broke after frame tombstone: %v", err)
 		}
+		if _, err := tbl.Resolve(sourceA); err != nil {
+			t.Errorf("source handle broke after frame tombstone: %v", err)
+		}
 		if _, err := tbl.Resolve(frameB); err != nil {
 			t.Errorf("server B frame broke after server A tombstone: %v", err)
+		}
+		if err := tbl.TombstoneKinds(a, core.KindSource); err != nil {
+			t.Fatalf("TombstoneKinds(source): %v", err)
+		}
+		if _, err := tbl.Resolve(sourceA); !errorsIs(err, core.ErrStaleEpoch) {
+			t.Errorf("expected ErrStaleEpoch on tombstoned source, got %v", err)
+		}
+	})
+
+	t.Run("source kind is disjoint from other kinds and retires on bump epoch", func(t *testing.T) {
+		tbl := core.NewTable()
+		s, epoch := newServer(t, tbl)
+		seen := make(map[core.VirtualID]core.IDKind)
+		var srcHandle core.VirtualID
+		for _, k := range []core.IDKind{core.KindThread, core.KindFrame, core.KindVariable, core.KindBreakpoint, core.KindSource} {
+			v, err := tbl.Virtualize(s, epoch, k, 42)
+			if err != nil {
+				t.Fatalf("Virtualize(%v): %v", k, err)
+			}
+			if prev, dup := seen[v]; dup {
+				t.Fatalf("kind %v collided with %v on handle %d", k, prev, v)
+			}
+			seen[v] = k
+			if k == core.KindSource {
+				srcHandle = v
+			}
+		}
+		if _, err := tbl.BumpEpoch(s); err != nil {
+			t.Fatalf("BumpEpoch: %v", err)
+		}
+		if _, err := tbl.Resolve(srcHandle); !errorsIs(err, core.ErrStaleEpoch) {
+			t.Errorf("expected ErrStaleEpoch for retired source handle, got %v", err)
 		}
 	})
 }

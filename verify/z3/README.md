@@ -2,7 +2,7 @@
 
 `verify/z3/id_mapping.py` models the actual state and transitions of
 `internal/core/ids.go` in Z3 and proves an inductive invariant `Inv(S)` over
-the full `int32` DAP id domain, all four `IDKind`s, and `1..MaxServers`.
+the full `int32` DAP id domain, all five `IDKind`s (`thread`, `frame`, `variable`, `breakpoint`, `source`), and `1..MaxServers`.
 
 | File            | Role                                                                                                                         |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------- |

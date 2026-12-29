@@ -156,8 +156,9 @@ func TestRouterEventBodySanitizesRawBackendIDs(t *testing.T) {
 		body map[string]any
 	}{
 		{"stopped", map[string]any{"reason": "breakpoint", "threadId": 99, "hitBreakpointIds": []int{7}}},
-		{"output", map[string]any{"category": "console", "output": "hi", "variablesReference": 55, "locationReference": 66}},
+		{"output", map[string]any{"category": "console", "output": "hi", "variablesReference": 55, "locationReference": 66, "source": map[string]any{"path": "/disk.js", "sourceReference": 0}}},
 		{"breakpoint", map[string]any{"reason": "changed", "breakpoint": map[string]any{"id": 12, "verified": true, "source": map[string]any{"path": "/a.c", "sourceReference": 88}}}},
+		{"loadedSource", map[string]any{"reason": "new", "source": map[string]any{"name": "virtual.js", "sourceReference": 42, "sources": []map[string]any{{"name": "nested.js", "sourceReference": 43}}}}},
 		{"invalidated", map[string]any{"areas": []string{"stacks"}, "threadId": 99, "stackFrameId": 0}},
 	}
 	for i, ev := range events {
@@ -185,6 +186,9 @@ func TestRouterEventBodySanitizesRawBackendIDs(t *testing.T) {
 	wantBP7, _ := r.Virtualize(sid, core.KindBreakpoint, 7)
 	wantVar55, _ := r.Virtualize(sid, core.KindVariable, 55)
 	wantBP12, _ := r.Virtualize(sid, core.KindBreakpoint, 12)
+	wantSrc88, _ := r.Virtualize(sid, core.KindSource, 88)
+	wantSrc42, _ := r.Virtualize(sid, core.KindSource, 42)
+	wantSrc43, _ := r.Virtualize(sid, core.KindSource, 43)
 	wantFrame0, _ := r.Virtualize(sid, core.KindFrame, 0)
 
 	var stopped struct {
@@ -202,9 +206,11 @@ func TestRouterEventBodySanitizesRawBackendIDs(t *testing.T) {
 	}
 
 	var output struct {
-		VariablesReference int32          `json:"variablesReference"`
-		LocationReference  *int32         `json:"locationReference"`
-		Source             map[string]any `json:"source"`
+		VariablesReference int32  `json:"variablesReference"`
+		LocationReference  *int32 `json:"locationReference"`
+		Source             struct {
+			SourceReference *int32 `json:"sourceReference"`
+		} `json:"source"`
 	}
 	if err := json.Unmarshal(recv["output"].Body, &output); err != nil {
 		t.Fatalf("unmarshal output: %v", err)
@@ -214,6 +220,9 @@ func TestRouterEventBodySanitizesRawBackendIDs(t *testing.T) {
 	}
 	if output.LocationReference != nil {
 		t.Fatalf("expected output.locationReference cleared, got %v", *output.LocationReference)
+	}
+	if output.Source.SourceReference != nil {
+		t.Fatalf("expected output.source.sourceReference=0 cleared to nil, got %v", *output.Source.SourceReference)
 	}
 
 	var bp struct {
@@ -230,8 +239,26 @@ func TestRouterEventBodySanitizesRawBackendIDs(t *testing.T) {
 	if bp.Breakpoint.ID != int32(wantBP12) || bp.Breakpoint.ID == 12 {
 		t.Fatalf("breakpoint.id=%d want virtual %d", bp.Breakpoint.ID, wantBP12)
 	}
-	if bp.Breakpoint.Source.SourceReference != nil {
-		t.Fatalf("expected breakpoint.source.sourceReference cleared, got %v", *bp.Breakpoint.Source.SourceReference)
+	if bp.Breakpoint.Source.SourceReference == nil || *bp.Breakpoint.Source.SourceReference != int32(wantSrc88) || *bp.Breakpoint.Source.SourceReference == 88 {
+		t.Fatalf("expected breakpoint.source.sourceReference virtualized to %d, got %v", wantSrc88, bp.Breakpoint.Source.SourceReference)
+	}
+
+	var ls struct {
+		Source struct {
+			SourceReference *int32 `json:"sourceReference"`
+			Sources         []struct {
+				SourceReference *int32 `json:"sourceReference"`
+			} `json:"sources"`
+		} `json:"source"`
+	}
+	if err := json.Unmarshal(recv["loadedSource"].Body, &ls); err != nil {
+		t.Fatalf("unmarshal loadedSource: %v", err)
+	}
+	if ls.Source.SourceReference == nil || *ls.Source.SourceReference != int32(wantSrc42) || *ls.Source.SourceReference == 42 {
+		t.Fatalf("expected loadedSource.source.sourceReference virtualized to %d, got %v", wantSrc42, ls.Source.SourceReference)
+	}
+	if len(ls.Source.Sources) != 1 || ls.Source.Sources[0].SourceReference == nil || *ls.Source.Sources[0].SourceReference != int32(wantSrc43) || *ls.Source.Sources[0].SourceReference == 43 {
+		t.Fatalf("expected nested loadedSource.source.sources[0].sourceReference virtualized to %d, got %+v", wantSrc43, ls.Source.Sources)
 	}
 
 	var inv struct {

@@ -31,9 +31,11 @@ type fakeState struct {
 	sawFuncBPCall bool
 	lastFuncBPs   []any
 	lastLineBPs   []map[string]any
+	lastBPSource  map[string]any
 	lastDataBPs   []map[string]any
 	lastDataInfo  map[string]any
 	lastReadMem   map[string]any
+	lastSourceReq map[string]any
 }
 
 func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
@@ -94,11 +96,13 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 				case "setBreakpoints":
 					var req struct {
 						Arguments struct {
+							Source      map[string]any   `json:"source"`
 							Breakpoints []map[string]any `json:"breakpoints"`
 						} `json:"arguments"`
 					}
 					_ = json.Unmarshal(raw, &req)
 					st.mu.Lock()
+					st.lastBPSource = req.Arguments.Source
 					st.lastLineBPs = req.Arguments.Breakpoints
 					st.mu.Unlock()
 					respBPs := make([]map[string]any, 0, len(req.Arguments.Breakpoints))
@@ -164,7 +168,22 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 					sendEvent("stopped", map[string]any{"reason": "entry", "threadId": 1})
 				case "stackTrace":
 					sendResp(env.Seq, env.Command, map[string]any{
-						"stackFrames": []map[string]any{{"id": 0, "name": "main", "line": 1, "column": 1}},
+						"stackFrames": []map[string]any{{
+							"id": 0, "name": "main", "line": 2, "column": 1,
+							"source": map[string]any{"name": "virtual.js", "sourceReference": 42},
+						}},
+					})
+				case "source":
+					var req struct {
+						Arguments map[string]any `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					st.mu.Lock()
+					st.lastSourceReq = req.Arguments
+					st.mu.Unlock()
+					sendResp(env.Seq, env.Command, map[string]any{
+						"content":  "line1\nline2\nline3\nline4\n",
+						"mimeType": "text/javascript",
 					})
 				case "scopes":
 					sendResp(env.Seq, env.Command, map[string]any{
@@ -438,5 +457,78 @@ func TestCLIMilestone1FlagsAndSubcommands(t *testing.T) {
 	st.mu.Unlock()
 	if gotHost != "127.0.0.1" || gotPort != "2345" {
 		t.Fatalf("unexpected remote attach config: host=%q port=%q", gotHost, gotPort)
+	}
+}
+
+func TestCLISourceAndSourceRefBreakpoint(t *testing.T) {
+	sock, st, cleanup := startTestDaemon(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	var stdout, stderr bytes.Buffer
+
+	if err := run(ctx, []string{
+		"launch", "--socket", sock, "--no-autospawn",
+		"--path", "/tmp/virtual.js", "--stop-on-entry", "--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("launch: %v (stderr=%s)", err, stderr.String())
+	}
+	var launchRes workflow.StopResult
+	if err := json.Unmarshal(stdout.Bytes(), &launchRes); err != nil {
+		t.Fatalf("decode launch json: %v", err)
+	}
+	if launchRes.TopFrame == nil || launchRes.TopFrame.SourceReference == 0 {
+		t.Fatalf("expected virtual SourceReference on topFrame, got %+v", launchRes.TopFrame)
+	}
+	srcRef := scopeRefString(launchRes.TopFrame.SourceReference)
+
+	// Text output for windowed source.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"source", "--socket", sock, "--session", "1",
+		"--source-ref", srcRef, "--start-line", "2", "--line-count", "2",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("source text: %v", err)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "[text/javascript]") || !strings.Contains(out, "lines 2-3 of 4 (truncated)") || !strings.Contains(out, "2: line2") || !strings.Contains(out, "3: line3") {
+		t.Fatalf("unexpected source text output: %q", out)
+	}
+	st.mu.Lock()
+	rawRef, _ := st.lastSourceReq["sourceReference"].(float64)
+	st.mu.Unlock()
+	if rawRef != 42 {
+		t.Fatalf("expected raw sourceReference=42 on wire, got %#v", st.lastSourceReq)
+	}
+
+	// JSON output for source.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"source", "--socket", sock, "--session", "1",
+		"--source-ref", srcRef, "--start-line", "2", "--line-count", "2", "--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("source json: %v", err)
+	}
+	var srcRes workflow.SourceResult
+	if err := json.Unmarshal(stdout.Bytes(), &srcRes); err != nil {
+		t.Fatalf("decode source json: %v", err)
+	}
+	if srcRes.StartLine != 2 || srcRes.EndLine != 3 || srcRes.TotalLines != 4 || !srcRes.Truncated {
+		t.Fatalf("unexpected source json: %+v", srcRes)
+	}
+
+	// Breakpoint using --source-ref.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"bp", "--socket", sock, "--session", "1",
+		"--source-ref", srcRef, "--lines", "3",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("bp --source-ref: %v", err)
+	}
+	st.mu.Lock()
+	bpSrcRef, _ := st.lastBPSource["sourceReference"].(float64)
+	st.mu.Unlock()
+	if bpSrcRef != 42 {
+		t.Fatalf("expected raw source.sourceReference=42 in setBreakpoints, got %#v", st.lastBPSource)
 	}
 }

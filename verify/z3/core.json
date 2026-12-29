@@ -4,7 +4,7 @@
   "z3_version": "5.5.0",
   "constants": {
     "max_servers": 2048,
-    "kind_count": 4,
+    "kind_count": 5,
     "int32_min": -2147483648,
     "int32_max": 2147483647,
     "virtual_id_zero_reserved": true,
@@ -13,7 +13,8 @@
       "thread": 0,
       "frame": 1,
       "variable": 2,
-      "breakpoint": 3
+      "breakpoint": 3,
+      "source": 4
     }
   },
   "proved": {

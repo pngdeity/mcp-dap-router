@@ -54,11 +54,11 @@ type VirtualID int64
 // holds from silently resolving to a different thread after a restart.
 type Epoch uint32
 
-// IDKind discriminates the four independent DAP id namespaces.
+// IDKind discriminates the five independent DAP id namespaces.
 //
-// Threads, frames, variables and breakpoints are numbered by the adapter
-// independently, so thread 3 and frame 3 are unrelated. They must not share a
-// virtual namespace.
+// Threads, frames, variables, breakpoints, and sources are numbered by the
+// adapter independently, so thread 3 and frame 3 are unrelated. They must not
+// share a virtual namespace.
 type IDKind uint8
 
 const (
@@ -70,7 +70,12 @@ const (
 	KindVariable
 	// KindBreakpoint identifies a DAP breakpoint id.
 	KindBreakpoint
+	// KindSource identifies a DAP sourceReference.
+	KindSource
 )
+
+// KindCount is the total number of IDKind namespaces modeled by Tier 2.
+const KindCount = int(KindSource) + 1
 
 // String renders the kind for error messages and test output.
 func (k IDKind) String() string {
@@ -83,6 +88,8 @@ func (k IDKind) String() string {
 		return "variable"
 	case KindBreakpoint:
 		return "breakpoint"
+	case KindSource:
+		return "source"
 	}
 	return fmt.Sprintf("IDKind(%d)", uint8(k))
 }
@@ -349,7 +356,7 @@ func (t *Table) TombstoneKinds(s ServerID, kinds ...IDKind) error {
 	if !t.IsLive(s) {
 		return fmt.Errorf("%w: %d", ErrUnknownServer, s)
 	}
-	var match [4]bool
+	var match [KindCount]bool
 	for _, k := range kinds {
 		if int(k) < len(match) {
 			match[k] = true

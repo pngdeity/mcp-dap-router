@@ -74,18 +74,21 @@ verifies compiled constants and behaviors at test time.
     (`CrossServerIsolation`), in-place `Respawn` with epoch bump,
     sanitized/virtualized `RouterEvent.Body`, and best-effort `cancel` on timeout.
   - `workflow`: shared agent-ergonomic macro-operations (`Launch` with `Env`,
-    `Attach` local or remote, `Core`, `Context` with source snippets and
-    `InstructionPointerReference`, `Variables` with `MemoryReference`, `Step`,
-    `Continue`, `Pause`, `Evaluate` with `MemoryReference`, capability-gated
-    `SetBreakpoints` supporting `condition`/`hitCondition`/`logMessage`,
-    `SetVariable`, `Info`, `SetExceptionBreakpoints`, `ExceptionInfo`,
-    `Disassemble`, `DataBreakpointInfo`, `SetDataBreakpoints`, `ReadMemory`
-    with hex+ASCII dump, `Restart`, `Stop`, `ListSessions`), `startDebugging`
-    child-session spawning (`ChildBackendProvider` + `DelegatingBackend`
-    bootstrap routing and cleanup) with breakpoint inheritance, virtualized
-    `HitBreakpointIDs`, `FlexInt`, `OutputEvent` capture, and
-    `PresentationHint` formatting.
-  - `mcp`: thin MCP server with 21 session-explicit tools, 2 prompts,
+    `Attach` local or remote, `Core`, `Context` with disk or virtual DAP
+    `source` snippets and `InstructionPointerReference`, `Source` with
+    line-range windowing and byte capping, `Variables` with `MemoryReference`,
+    `Step`, `Continue`, `Pause`, `Evaluate` with `MemoryReference`,
+    capability-gated `SetBreakpoints` supporting
+    `condition`/`hitCondition`/`logMessage` and session-scoped
+    `sourceReference`, `SetVariable`, `Info`, `SetExceptionBreakpoints`,
+    `ExceptionInfo`, `Disassemble`, `DataBreakpointInfo`,
+    `SetDataBreakpoints`, `ReadMemory` with hex+ASCII dump, `Restart`, `Stop`,
+    `ListSessions`), `startDebugging` child-session spawning
+    (`ChildBackendProvider` + `DelegatingBackend` bootstrap routing and
+    cleanup) with breakpoint inheritance, virtualized `HitBreakpointIDs` and
+    `SourceReference` handles (`KindSource`), `FlexInt`, `OutputEvent`
+    capture, and `PresentationHint` formatting.
+  - `mcp`: thin MCP server with 22 session-explicit tools, 2 prompts,
     per-`ServerSession` ownership isolation (inherited by `startDebugging` child
     sessions via `ownerOf` and recorded on delegated parent bootstrap sessions),
     and write-serialized `SerializedConn` / `NotifyTransport` emitting sanitized
@@ -95,9 +98,10 @@ verifies compiled constants and behaviors at test time.
     helper powering `cmd/dapctl` (`//go:build unix` until after v1.0).
 - **Binaries & skill:** `cmd/mcp-dap-router` (MCP stdio default + `--daemon`),
   `cmd/dapctl` (full CLI parity with auto-spawn, `--cwd`, `--env`, `--lldb`,
-  `--python`, `--js-debug`, `--node`, remote `attach`, conditional `bp`,
-  `data-bp-info`, `data-bp`, `read-memory`, `--timeout`, `--frame 0` forwarding,
-  `vars`, `restart`), and `skills/dapctl/SKILL.md`.
+  `--python`, `--js-debug`, `--node`, remote `attach`, conditional `bp` and
+  `--source-ref`, `source`, `data-bp-info`, `data-bp`, `read-memory`,
+  `--timeout`, `--frame 0` forwarding, `vars`, `restart`), and
+  `skills/dapctl/SKILL.md`.
 - **Tests:** custody defect/fix & non-blocking reverse-request regression
   (`custody_test.go`), adapter `Env`/remote attach/`lldb-dap`/`debugpy`/
   `js-debug` (`adapter_test.go`), cross-server isolation, event sanitization,
@@ -115,8 +119,9 @@ verifies compiled constants and behaviors at test time.
   conditional-BP/watchpoint/`readMemory` E2E (`e2e_delve_test.go`), live Python
   (`debugpy`) launch/variables/restart, subprocess `startDebugging`, and remote
   `debugpy.listen` attach E2E (`e2e_python_test.go`), live Node/TS
-  (`vscode-js-debug`) delegated launch/variables, VLQ source map, and polyglot
-  Node+Python isolation E2E (`e2e_jsdebug_test.go`), live `.NET 10`
+  (`vscode-js-debug`) delegated launch/variables, VLQ source map, virtual
+  `vm.runInNewContext` `source` request, and polyglot Node+Python isolation
+  E2E (`e2e_jsdebug_test.go`), live `.NET 10`
   (`netcoredbg`) single-session, variables, exception, and polyglot GDB+`.NET`
   multi-session isolation E2E (`e2e_dotnet_test.go`), and Bash workflow + real
   subprocess stdio E2E tests (`e2e_bash_test.go`).

@@ -34,8 +34,11 @@ func TestContractConstantsMatchCore(t *testing.T) {
 			t.Errorf("int32 range: proof used [%d, %d], core.DAPID is int32 [%d, %d]",
 				d.Constants.Int32Min, d.Constants.Int32Max, math.MinInt32, math.MaxInt32)
 		}
-		if d.Constants.KindCount != 4 {
-			t.Errorf("kind_count: proof used %d, core has 4 IDKinds", d.Constants.KindCount)
+		if d.Constants.KindCount != core.KindCount {
+			t.Errorf("kind_count: proof used %d, core.KindCount is %d", d.Constants.KindCount, core.KindCount)
+		}
+		if len(d.Constants.Kinds) != core.KindCount {
+			t.Errorf("kinds map len: proof has %d entries, core.KindCount is %d", len(d.Constants.Kinds), core.KindCount)
 		}
 		if !d.Constants.VirtualIDZeroReserved {
 			t.Error("proof did not reserve virtual id 0, but core.NewTable seeds next = 1")
@@ -51,6 +54,7 @@ func TestContractConstantsMatchCore(t *testing.T) {
 			core.KindFrame:      "frame",
 			core.KindVariable:   "variable",
 			core.KindBreakpoint: "breakpoint",
+			core.KindSource:     "source",
 		} {
 			want, ok := d.Constants.Kinds[name]
 			if !ok {

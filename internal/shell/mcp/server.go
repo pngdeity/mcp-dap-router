@@ -351,7 +351,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_breakpoint",
-		Description: "Set line breakpoints for a file and/or function breakpoints in a session, including optional condition, hitCondition, and logMessage (capability-gated).",
+		Description: "Set line breakpoints for a file (or virtual sourceReference) and/or function breakpoints in a session, including optional condition, hitCondition, and logMessage (capability-gated).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.BreakpointParams) (*mcp.CallToolResult, any, error) {
 		return s.handleBreakpoint(ctx, callerFromRequest(req), in)
 	})
@@ -368,6 +368,13 @@ func (s *Server) registerTools() {
 		Description: "Query threads, breakpoints, sources, modules, or capabilities for a session.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.InfoParams) (*mcp.CallToolResult, any, error) {
 		return s.handleInfo(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_source",
+		Description: "Fetch source contents via DAP source request for a virtualized sourceReference handle and/or path (supports startLine/lineCount windowing).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.SourceParams) (*mcp.CallToolResult, any, error) {
+		return s.handleSource(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
@@ -442,7 +449,7 @@ func (s *Server) registerPrompts() {
 			"Debug %s with %s using mcp-dap-router:\n"+
 				"1. Call debug_launch (debugger=%q, path=%q, fullContext=true, breakpoints=[...]).\n"+
 				"2. Check session capabilities via debug_info (type=\"capabilities\") before exception/disassembly calls.\n"+
-				"3. Always pass the returned virtualized sessionId, threadId, frameId, and variablesReference values back.\n"+
+				"3. Always pass the returned virtualized sessionId, threadId, frameId, variablesReference, and sourceReference values back.\n"+
 				"4. Use debug_step / debug_continue / debug_evaluate to isolate the root cause.\n"+
 				"5. Call debug_stop when finished.",
 			target, dbg, dbg, target,
@@ -685,6 +692,17 @@ func (s *Server) handleInfo(ctx context.Context, c caller, in workflow.InfoParam
 		return errResult(err), nil, nil
 	}
 	return textResult(msg), nil, nil
+}
+
+func (s *Server) handleSource(ctx context.Context, c caller, in workflow.SourceParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
+	res, err := s.svc.Source(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
 }
 
 func (s *Server) handleRestart(ctx context.Context, c caller, in workflow.RestartParams) (*mcp.CallToolResult, any, error) {

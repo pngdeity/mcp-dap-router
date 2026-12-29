@@ -111,6 +111,14 @@ the target session's advertised `dap.Capabilities`. Callers can inspect a
 session's flags via `Info(type="capabilities")` (exposed as `debug_info` and
 `dapctl info`).
 
+`Source` (`debug_source` / `dapctl source`) retrieves virtual, generated, or
+in-memory source text via DAP `source` using the 5th `core.IDKind`
+(`KindSource`), which is session-scoped (surviving `Continue`/`Step` resume
+and retired on `BumpEpoch`/`ReleaseServer`). `Source.SourceReference` values
+are virtualized across router event sanitization, stack frames, breakpoints,
+disassembly locations, and `loadedSources`; breakpoints set against a
+`sourceReference` are intentionally not persisted across `Restart`.
+
 ## Reverse requests and child sessions
 
 Adapters may initiate DAP reverse requests (for example, `startDebugging` or

@@ -50,10 +50,10 @@ import z3
 # ---------------------------------------------------------------------------
 
 MAX_SERVERS = 2048  # core.MaxServers, 11 bits
-KIND_COUNT = 4  # thread, frame, variable, breakpoint
+KIND_COUNT = 5  # thread, frame, variable, breakpoint, source
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
-KIND_NAMES = {"thread": 0, "frame": 1, "variable": 2, "breakpoint": 3}
+KIND_NAMES = {"thread": 0, "frame": 1, "variable": 2, "breakpoint": 3, "source": 4}
 TIMEOUT_MS = 30_000
 
 

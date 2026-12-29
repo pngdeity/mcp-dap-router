@@ -290,3 +290,132 @@ print(tag, n * 2)
 		t.Fatalf("Stop python: %v", err)
 	}
 }
+
+func TestJSDebugVirtualSourceRequestEndToEnd(t *testing.T) {
+	jsDebugPath := requireJSDebugAndNode(t)
+	tmp := t.TempDir()
+	host := filepath.Join(tmp, "host.js")
+	code := `const vm = require("vm");
+const src = [
+  "function calc(a, b) {",
+  "  debugger;",
+  "  const total = a + b;",
+  "  return total * 2;",
+  "}",
+  "calc(19, 23);",
+].join("\n");
+const result = vm.runInNewContext(src, {}, { filename: "virtual-calc.js" });
+console.log("result=" + result);
+`
+	if err := os.WriteFile(host, []byte(code), 0o600); err != nil {
+		t.Fatalf("write host.js: %v", err)
+	}
+
+	r := router.New()
+	svc := New(r, nil)
+	defer r.CloseAll(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res, err := svc.Launch(ctx, LaunchParams{
+		Debugger:    "node",
+		Mode:        "source",
+		Path:        host,
+		JSDebugPath: jsDebugPath,
+		StopOnEntry: true,
+	})
+	if err != nil {
+		t.Fatalf("Launch host.js: %v", err)
+	}
+	sid := FlexInt(res.SessionID)
+
+	// Continue to the `debugger;` statement inside the vm.runInNewContext virtual script.
+	res, err = svc.Continue(ctx, ContinueParams{SessionID: sid, FullContext: true})
+	if err != nil {
+		t.Fatalf("Continue to debugger;: %v", err)
+	}
+	if res.Terminated || res.TopFrame == nil {
+		t.Fatalf("expected live stop inside virtual-calc.js, got %+v", res)
+	}
+	srcVID := res.TopFrame.SourceReference
+	if srcVID == 0 {
+		t.Fatalf("expected positive virtual SourceReference on frame, got %+v", res.TopFrame)
+	}
+	if b, err := r.Resolve(srcVID, core.KindSource); err != nil || b.Server != res.SessionID || b.DAP <= 0 {
+		t.Fatalf("expected valid KindSource binding for %d, got %+v err=%v", srcVID, b, err)
+	}
+	if _, err := r.Resolve(srcVID, core.KindFrame); err == nil {
+		t.Fatalf("expected KindFrame resolve on source handle %d to fail", srcVID)
+	}
+	snipText := strings.Join(res.TopFrame.Snippet, "\n")
+	if !strings.Contains(snipText, "debugger;") || !strings.Contains(snipText, "const total = a + b;") {
+		t.Fatalf("expected virtual source snippet auto-populated via DAP source, got %q", snipText)
+	}
+
+	// Full source fetch.
+	fullSrc, err := svc.Source(ctx, SourceParams{
+		SessionID:       sid,
+		SourceReference: FlexInt(srcVID),
+	})
+	if err != nil {
+		t.Fatalf("Source(full): %v", err)
+	}
+	if fullSrc.TotalLines < 6 || fullSrc.Truncated || !strings.Contains(fullSrc.Content, "return total * 2;") {
+		t.Fatalf("unexpected full virtual source: %+v", fullSrc)
+	}
+
+	// Windowed source fetch.
+	winSrc, err := svc.Source(ctx, SourceParams{
+		SessionID:       sid,
+		SourceReference: FlexInt(srcVID),
+		StartLine:       2,
+		LineCount:       3,
+	})
+	if err != nil {
+		t.Fatalf("Source(window): %v", err)
+	}
+	if winSrc.StartLine != 2 || winSrc.EndLine != 4 || winSrc.TotalLines != fullSrc.TotalLines || !winSrc.Truncated {
+		t.Fatalf("unexpected windowed source metadata: %+v", winSrc)
+	}
+	if !strings.Contains(winSrc.Content, "debugger;") || !strings.Contains(winSrc.Content, "return total * 2;") || strings.Contains(winSrc.Content, "calc(19, 23)") {
+		t.Fatalf("unexpected windowed source content: %q", winSrc.Content)
+	}
+
+	// Set a breakpoint in the virtual source on line 4 (`return total * 2;`).
+	bpRes, err := svc.SetBreakpoints(ctx, BreakpointParams{
+		SessionID:       sid,
+		SourceReference: FlexInt(srcVID),
+		Lines:           []int{4},
+	})
+	if err != nil {
+		t.Fatalf("SetBreakpoints(sourceReference): %v", err)
+	}
+	if len(bpRes.Breakpoints) != 1 || !bpRes.Breakpoints[0].Verified {
+		t.Fatalf("expected verified breakpoint in virtual source, got %+v", bpRes)
+	}
+
+	// Continue to line 4 and verify evaluation + session-scoped KindSource survival.
+	res, err = svc.Continue(ctx, ContinueParams{SessionID: sid, FullContext: true})
+	if err != nil {
+		t.Fatalf("Continue to line 4: %v", err)
+	}
+	if res.Terminated || res.TopFrame == nil || res.TopFrame.Line != 4 {
+		t.Fatalf("expected stop at virtual-calc.js:4, got %+v", res)
+	}
+	fvid := FlexInt(res.TopFrame.ID)
+	ev, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "total", FrameID: &fvid})
+	if err != nil || strings.TrimSpace(ev.Result) != "42" {
+		t.Fatalf("Evaluate(total): res=%+v err=%v", ev, err)
+	}
+	if _, err := svc.Source(ctx, SourceParams{SessionID: sid, SourceReference: FlexInt(srcVID)}); err != nil {
+		t.Fatalf("expected KindSource handle to survive Continue, got %v", err)
+	}
+
+	if _, err := svc.Stop(ctx, StopParams{SessionID: sid}); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := r.Resolve(srcVID, core.KindSource); err == nil {
+		t.Fatalf("expected source handle invalidated after Stop")
+	}
+}

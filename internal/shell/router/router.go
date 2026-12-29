@@ -612,6 +612,22 @@ func (s *managedServer) sanitizeStoppedEvent(body *dap.StoppedEventBody) {
 	}
 }
 
+func (s *managedServer) virtualizeSource(src *dap.Source) {
+	if src == nil {
+		return
+	}
+	if src.SourceReference != nil {
+		if *src.SourceReference > 0 {
+			src.SourceReference = s.virtualizeEventIDPtr(core.KindSource, src.SourceReference)
+		} else {
+			src.SourceReference = nil
+		}
+	}
+	for i := range src.Sources {
+		s.virtualizeSource(&src.Sources[i])
+	}
+}
+
 func (s *managedServer) sanitizeOutputEvent(body *dap.OutputEventBody) {
 	if body.VariablesReference != nil && *body.VariablesReference > 0 {
 		v, ok := s.virtualizeEventID(core.KindVariable, core.DAPID(*body.VariablesReference))
@@ -621,9 +637,7 @@ func (s *managedServer) sanitizeOutputEvent(body *dap.OutputEventBody) {
 		body.VariablesReference = &v
 	}
 	body.LocationReference = nil
-	if body.Source != nil {
-		body.Source.SourceReference = nil
-	}
+	s.virtualizeSource(body.Source)
 }
 
 func (s *managedServer) sanitizeEventBody(evName dap.EventName, typedBody any) json.RawMessage {
@@ -654,9 +668,7 @@ func (s *managedServer) sanitizeEventBody(evName dap.EventName, typedBody any) j
 	case dap.EventNameBreakpointEvent:
 		if body, ok := typedBody.(*dap.BreakpointEventBody); ok {
 			body.Breakpoint.ID = s.virtualizeEventIDPtr(core.KindBreakpoint, body.Breakpoint.ID)
-			if body.Breakpoint.Source != nil {
-				body.Breakpoint.Source.SourceReference = nil
-			}
+			s.virtualizeSource(body.Breakpoint.Source)
 		}
 	case dap.EventNameInvalidatedEvent:
 		if body, ok := typedBody.(*dap.InvalidatedEventBody); ok {
@@ -665,7 +677,7 @@ func (s *managedServer) sanitizeEventBody(evName dap.EventName, typedBody any) j
 		}
 	case dap.EventNameLoadedSourceEvent:
 		if body, ok := typedBody.(*dap.LoadedSourceEventBody); ok {
-			body.Source.SourceReference = nil
+			s.virtualizeSource(&body.Source)
 		}
 	}
 	sanitized, err := json.Marshal(typedBody)
