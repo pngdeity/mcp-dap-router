@@ -124,9 +124,28 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 	for _, tool := range tools.Tools {
 		found[tool.Name] = true
 	}
-	for _, want := range []string{"debug_launch", "debug_sessions", "debug_context", "debug_step", "debug_evaluate", "debug_stop"} {
+	for _, want := range []string{
+		"debug_launch", "debug_attach", "debug_core", "debug_sessions",
+		"debug_context", "debug_step", "debug_continue", "debug_pause",
+		"debug_evaluate", "debug_breakpoint", "debug_set_variable", "debug_info",
+		"debug_exception_breakpoints", "debug_exception_info", "debug_disassemble", "debug_stop",
+	} {
 		if !found[want] {
 			t.Errorf("missing expected tool %q", want)
+		}
+	}
+
+	prompts, err := cs.ListPrompts(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListPrompts: %v", err)
+	}
+	foundPrompts := make(map[string]bool)
+	for _, p := range prompts.Prompts {
+		foundPrompts[p.Name] = true
+	}
+	for _, want := range []string{"debug-session", "debug-polyglot"} {
+		if !foundPrompts[want] {
+			t.Errorf("missing expected prompt %q", want)
 		}
 	}
 

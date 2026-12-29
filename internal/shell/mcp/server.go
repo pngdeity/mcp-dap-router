@@ -131,6 +131,7 @@ func New(svc *workflow.Service) *Server {
 		}, nil),
 	}
 	s.registerTools()
+	s.registerPrompts()
 	return s
 }
 
@@ -199,16 +200,23 @@ func callerFromRequest(req *mcp.CallToolRequest) caller {
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_launch",
-		Description: "Spawn a new isolated DAP debug session (gdb, delve, or bash) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
+		Description: "Spawn a new isolated DAP debug session (gdb, delve, bash, or dotnet/netcoredbg) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.LaunchParams) (*mcp.CallToolResult, any, error) {
 		return s.handleLaunch(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_attach",
-		Description: "Attach a new isolated DAP debug session to a live process ID.",
+		Description: "Attach a new isolated DAP debug session (gdb, delve, or dotnet/netcoredbg) to a live process ID.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
 		return s.handleAttach(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_core",
+		Description: "Open a post-mortem core dump in a new isolated DAP debug session (gdb or delve).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.CoreParams) (*mcp.CallToolResult, any, error) {
+		return s.handleCore(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
@@ -269,9 +277,30 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_info",
-		Description: "Query threads, breakpoints, sources, or modules for a session.",
+		Description: "Query threads, breakpoints, sources, modules, or capabilities for a session.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.InfoParams) (*mcp.CallToolResult, any, error) {
 		return s.handleInfo(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_exception_breakpoints",
+		Description: "Configure exception breakpoint filters on a session (capability-gated).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.ExceptionBreakpointParams) (*mcp.CallToolResult, any, error) {
+		return s.handleExceptionBreakpoints(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_exception_info",
+		Description: "Fetch exception details for a thread stopped on an exception (capability-gated).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.ExceptionInfoParams) (*mcp.CallToolResult, any, error) {
+		return s.handleExceptionInfo(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_disassemble",
+		Description: "Disassemble instructions around a memoryReference when supported by the adapter (capability-gated).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.DisassembleParams) (*mcp.CallToolResult, any, error) {
+		return s.handleDisassemble(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
@@ -279,6 +308,52 @@ func (s *Server) registerTools() {
 		Description: "Terminate or detach one session without disturbing any other active session.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.StopParams) (*mcp.CallToolResult, any, error) {
 		return s.handleStop(ctx, callerFromRequest(req), in)
+	})
+}
+
+func (s *Server) registerPrompts() {
+	s.mcp.AddPrompt(&mcp.Prompt{
+		Name:        "debug-session",
+		Description: "Step-by-step interactive debugging workflow using mcp-dap-router (gdb, delve, bash, or dotnet).",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "debugger", Description: "Target debugger (gdb, delve, bash, or dotnet)", Required: true},
+			{Name: "target", Description: "Executable, .dll, or script path", Required: true},
+		},
+	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		dbg := req.Params.Arguments["debugger"]
+		target := req.Params.Arguments["target"]
+		text := fmt.Sprintf(
+			"Debug %s with %s using mcp-dap-router:\n"+
+				"1. Call debug_launch (debugger=%q, path=%q, fullContext=true, breakpoints=[...]).\n"+
+				"2. Check session capabilities via debug_info (type=\"capabilities\") before exception/disassembly calls.\n"+
+				"3. Always pass the returned virtualized sessionId, threadId, frameId, and variablesReference values back.\n"+
+				"4. Use debug_step / debug_continue / debug_evaluate to isolate the root cause.\n"+
+				"5. Call debug_stop when finished.",
+			target, dbg, dbg, target,
+		)
+		return &mcp.GetPromptResult{
+			Description: "Interactive debugging session workflow",
+			Messages: []*mcp.PromptMessage{
+				{Role: "user", Content: &mcp.TextContent{Text: text}},
+			},
+		}, nil
+	})
+
+	s.mcp.AddPrompt(&mcp.Prompt{
+		Name:        "debug-polyglot",
+		Description: "Multi-session debugging across heterogeneous runtimes (for example C/GDB and .NET/netcoredbg).",
+	}, func(_ context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		text := "When debugging multiple processes or runtimes simultaneously:\n" +
+			"1. Launch each target with debug_launch; each receives an isolated ServerID, Epoch, and disjoint VirtualIDs.\n" +
+			"2. Inspect active sessions with debug_sessions before issuing commands.\n" +
+			"3. Stopping or crashing one session never invalidates VirtualIDs belonging to another session.\n" +
+			"4. Stop every session cleanly with debug_stop when finished."
+		return &mcp.GetPromptResult{
+			Description: "Polyglot multi-session debugging guidance",
+			Messages: []*mcp.PromptMessage{
+				{Role: "user", Content: &mcp.TextContent{Text: text}},
+			},
+		}, nil
 	})
 }
 
@@ -292,6 +367,38 @@ func (s *Server) handleLaunch(ctx context.Context, _ caller, in workflow.LaunchP
 
 func (s *Server) handleAttach(ctx context.Context, _ caller, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
 	res, err := s.svc.Attach(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleCore(ctx context.Context, _ caller, in workflow.CoreParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Core(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleExceptionBreakpoints(ctx context.Context, _ caller, in workflow.ExceptionBreakpointParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.SetExceptionBreakpoints(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleExceptionInfo(ctx context.Context, _ caller, in workflow.ExceptionInfoParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.ExceptionInfo(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleDisassemble(ctx context.Context, _ caller, in workflow.DisassembleParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Disassemble(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
 	}

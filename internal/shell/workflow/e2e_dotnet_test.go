@@ -236,3 +236,62 @@ func TestPolyglotGDBAndDotNetMultiSessionIsolationEndToEnd(t *testing.T) {
 		t.Fatalf("expected .NET session to finish cleanly, got res=%+v err=%v", contCS, err)
 	}
 }
+
+func TestDotNetExceptionInfoEndToEnd(t *testing.T) {
+	ncdPath := requireDotNetAndNetCoreDbg(t)
+	_, dllPath := buildDotNetFixture(t)
+
+	r := router.New()
+	svc := New(r, nil)
+	defer r.CloseAll(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Launch stopped at entry so we can inspect capabilities and set exception filters before throwing.
+	res, err := svc.Launch(ctx, LaunchParams{
+		Debugger:       "dotnet",
+		Mode:           "binary",
+		Path:           dllPath,
+		Args:           []string{"throw"},
+		NetCoreDbgPath: ncdPath,
+		StopOnEntry:    true,
+	})
+	if err != nil {
+		t.Fatalf("Launch dotnet throw: %v", err)
+	}
+	caps, err := r.Capabilities(res.SessionID)
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if len(caps.ExceptionBreakpointFilters) == 0 || caps.SupportsExceptionInfoRequest == nil || !*caps.SupportsExceptionInfoRequest {
+		t.Skipf("netcoredbg did not advertise exception filters/info: filters=%d", len(caps.ExceptionBreakpointFilters))
+	}
+
+	// Enable the first advertised filter (typically "all" or "user-unhandled").
+	filter := caps.ExceptionBreakpointFilters[0].Filter
+	if _, err := svc.SetExceptionBreakpoints(ctx, ExceptionBreakpointParams{
+		SessionID: FlexInt(res.SessionID),
+		Filters:   []string{filter},
+	}); err != nil {
+		t.Fatalf("SetExceptionBreakpoints(%q): %v", filter, err)
+	}
+
+	cont, err := svc.Continue(ctx, ContinueParams{SessionID: FlexInt(res.SessionID)})
+	if err != nil {
+		t.Fatalf("Continue to exception: %v", err)
+	}
+	if cont.Terminated {
+		t.Fatalf("expected stop on thrown InvalidOperationException, got terminated (output: %v)", cont.Output)
+	}
+	exInfo, err := svc.ExceptionInfo(ctx, ExceptionInfoParams{
+		SessionID: FlexInt(res.SessionID),
+		ThreadID:  FlexInt(cont.ThreadID),
+	})
+	if err != nil {
+		t.Fatalf("ExceptionInfo: %v", err)
+	}
+	if !strings.Contains(exInfo.FormatText(), "InvalidOperationException") && !strings.Contains(exInfo.FormatText(), "boom from dotnet") {
+		t.Fatalf("expected InvalidOperationException details, got %q", exInfo.FormatText())
+	}
+}

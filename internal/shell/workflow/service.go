@@ -229,23 +229,28 @@ func (c *ContextResult) FormatText() string {
 
 // StopResult describes the outcome of Launch, Attach, Core, Step, or Continue.
 type StopResult struct {
-	SessionID  core.ServerID  `json:"sessionId"`
-	Epoch      core.Epoch     `json:"epoch"`
-	AdapterID  string         `json:"adapterId,omitempty"`
-	Reason     string         `json:"reason,omitempty"`
-	Terminated bool           `json:"terminated,omitempty"`
-	ThreadID   core.VirtualID `json:"threadId,omitempty"`
-	TopFrame   *FrameView     `json:"topFrame,omitempty"`
-	Context    *ContextResult `json:"context,omitempty"`
-	Output     []string       `json:"output,omitempty"`
-	Message    string         `json:"message,omitempty"`
+	SessionID        core.ServerID    `json:"sessionId"`
+	Epoch            core.Epoch       `json:"epoch"`
+	AdapterID        string           `json:"adapterId,omitempty"`
+	Reason           string           `json:"reason,omitempty"`
+	Terminated       bool             `json:"terminated,omitempty"`
+	ThreadID         core.VirtualID   `json:"threadId,omitempty"`
+	HitBreakpointIDs []core.VirtualID `json:"hitBreakpointIds,omitempty"`
+	TopFrame         *FrameView       `json:"topFrame,omitempty"`
+	Context          *ContextResult   `json:"context,omitempty"`
+	Output           []string         `json:"output,omitempty"`
+	Message          string           `json:"message,omitempty"`
 }
 
 // FormatText renders StopResult concisely.
 func (s *StopResult) FormatText() string {
 	var b strings.Builder
 	if s.Context != nil {
-		fmt.Fprintf(&b, "Stopped (%s)\n", s.Reason)
+		fmt.Fprintf(&b, "Stopped (%s)", s.Reason)
+		if len(s.HitBreakpointIDs) > 0 {
+			fmt.Fprintf(&b, " [bps %v]", s.HitBreakpointIDs)
+		}
+		b.WriteByte('\n')
 		b.WriteString(s.Context.FormatText())
 		return b.String()
 	}
@@ -258,6 +263,9 @@ func (s *StopResult) FormatText() string {
 		fmt.Fprintf(&b, "Session %d (epoch %d) stopped", s.SessionID, s.Epoch)
 		if s.Reason != "" {
 			fmt.Fprintf(&b, " (%s)", s.Reason)
+		}
+		if len(s.HitBreakpointIDs) > 0 {
+			fmt.Fprintf(&b, " [bps %v]", s.HitBreakpointIDs)
 		}
 		if s.ThreadID != 0 {
 			fmt.Fprintf(&b, " thread %d", s.ThreadID)
@@ -342,6 +350,93 @@ func (r *SetVariableResult) FormatText() string {
 		return fmt.Sprintf("%s (%s)", r.Value, r.Type)
 	}
 	return r.Value
+}
+
+// ExceptionBreakpointParams configures DAP exception breakpoint filters.
+type ExceptionBreakpointParams struct {
+	SessionID FlexInt  `json:"sessionId"`
+	Filters   []string `json:"filters"`
+}
+
+// ExceptionInfoParams requests details about the exception that stopped a thread.
+type ExceptionInfoParams struct {
+	SessionID FlexInt `json:"sessionId"`
+	ThreadID  FlexInt `json:"threadId,omitempty"`
+}
+
+// ExceptionInfoResult holds formatted exception details.
+type ExceptionInfoResult struct {
+	SessionID   core.ServerID `json:"sessionId"`
+	ExceptionID string        `json:"exceptionId"`
+	Description string        `json:"description,omitempty"`
+	BreakMode   string        `json:"breakMode,omitempty"`
+	TypeName    string        `json:"typeName,omitempty"`
+	Message     string        `json:"message,omitempty"`
+	StackTrace  string        `json:"stackTrace,omitempty"`
+}
+
+// FormatText renders ExceptionInfoResult concisely.
+func (r *ExceptionInfoResult) FormatText() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Exception %s", r.ExceptionID)
+	if r.BreakMode != "" {
+		fmt.Fprintf(&b, " (%s)", r.BreakMode)
+	}
+	if r.TypeName != "" && r.TypeName != r.ExceptionID {
+		fmt.Fprintf(&b, "\n  type: %s", r.TypeName)
+	}
+	if r.Description != "" {
+		fmt.Fprintf(&b, "\n  description: %s", r.Description)
+	}
+	if r.Message != "" {
+		fmt.Fprintf(&b, "\n  message: %s", r.Message)
+	}
+	if r.StackTrace != "" {
+		fmt.Fprintf(&b, "\n  stack:\n%s", r.StackTrace)
+	}
+	return b.String()
+}
+
+// DisassembleParams requests disassembled instructions around a memory reference.
+type DisassembleParams struct {
+	SessionID         FlexInt `json:"sessionId"`
+	MemoryReference   string  `json:"memoryReference"`
+	Offset            FlexInt `json:"offset,omitempty"`
+	InstructionOffset FlexInt `json:"instructionOffset,omitempty"`
+	InstructionCount  FlexInt `json:"instructionCount,omitempty"`
+	ResolveSymbols    bool    `json:"resolveSymbols,omitempty"`
+}
+
+// InstructionView holds one disassembled instruction.
+type InstructionView struct {
+	Address     string `json:"address"`
+	Bytes       string `json:"bytes,omitempty"`
+	Instruction string `json:"instruction"`
+	Symbol      string `json:"symbol,omitempty"`
+	File        string `json:"file,omitempty"`
+	Line        int64  `json:"line,omitempty"`
+}
+
+// DisassembleResult holds disassembled instructions for a session.
+type DisassembleResult struct {
+	SessionID    core.ServerID     `json:"sessionId"`
+	Instructions []InstructionView `json:"instructions"`
+}
+
+// FormatText renders DisassembleResult concisely.
+func (r *DisassembleResult) FormatText() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session %d disassembly (%d instructions):", r.SessionID, len(r.Instructions))
+	for _, ins := range r.Instructions {
+		loc := ""
+		if ins.Symbol != "" {
+			loc = " <" + ins.Symbol + ">"
+		} else if ins.File != "" && ins.Line > 0 {
+			loc = fmt.Sprintf(" (%s:%d)", ins.File, ins.Line)
+		}
+		fmt.Fprintf(&b, "\n  %s: %s%s", ins.Address, ins.Instruction, loc)
+	}
+	return b.String()
 }
 
 type sessionMeta struct {
@@ -770,14 +865,21 @@ func (s *Service) waitForStop(ctx context.Context, sid core.ServerID, epoch core
 	if body.ThreadId != nil {
 		threadVID, _ = s.router.Virtualize(sid, core.KindThread, core.DAPID(*body.ThreadId))
 	}
+	var hitBPs []core.VirtualID
+	for _, bpID := range body.HitBreakpointIds {
+		if vid, verr := s.router.Virtualize(sid, core.KindBreakpoint, core.DAPID(bpID)); verr == nil {
+			hitBPs = append(hitBPs, vid)
+		}
+	}
 
 	out := &StopResult{
-		SessionID: sid,
-		Epoch:     epoch,
-		AdapterID: adapterID,
-		Reason:    body.Reason,
-		ThreadID:  threadVID,
-		Output:    outputs,
+		SessionID:        sid,
+		Epoch:            epoch,
+		AdapterID:        adapterID,
+		Reason:           body.Reason,
+		ThreadID:         threadVID,
+		HitBreakpointIDs: hitBPs,
+		Output:           outputs,
 	}
 
 	if fullContext {
@@ -1290,9 +1392,195 @@ func (s *Service) Info(ctx context.Context, p InfoParams) (string, error) {
 		}
 		return b.String(), nil
 
+	case "capabilities":
+		caps, err := s.router.Capabilities(sid)
+		if err != nil {
+			return "", err
+		}
+		return formatCapabilities(sid, caps), nil
+
 	default:
-		return "", fmt.Errorf("unsupported info type %q (expected threads, breakpoints, sources, or modules)", p.Type)
+		return "", fmt.Errorf("unsupported info type %q (expected threads, breakpoints, sources, modules, or capabilities)", p.Type)
 	}
+}
+
+func boolCap(p *bool) bool {
+	return p != nil && *p
+}
+
+func formatCapabilities(sid core.ServerID, caps dap.Capabilities) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session %d capabilities:", sid)
+	fmt.Fprintf(&b, "\n  supportsConfigurationDoneRequest: %t", boolCap(caps.SupportsConfigurationDoneRequest))
+	fmt.Fprintf(&b, "\n  supportsCancelRequest: %t", boolCap(caps.SupportsCancelRequest))
+	fmt.Fprintf(&b, "\n  supportsSetVariable: %t", boolCap(caps.SupportsSetVariable))
+	fmt.Fprintf(&b, "\n  supportsLoadedSourcesRequest: %t", boolCap(caps.SupportsLoadedSourcesRequest))
+	fmt.Fprintf(&b, "\n  supportsModulesRequest: %t", boolCap(caps.SupportsModulesRequest))
+	fmt.Fprintf(&b, "\n  supportsExceptionInfoRequest: %t", boolCap(caps.SupportsExceptionInfoRequest))
+	fmt.Fprintf(&b, "\n  supportsExceptionFilterOptions: %t", boolCap(caps.SupportsExceptionFilterOptions))
+	fmt.Fprintf(&b, "\n  supportsDisassembleRequest: %t", boolCap(caps.SupportsDisassembleRequest))
+	if len(caps.ExceptionBreakpointFilters) > 0 {
+		filters := make([]string, 0, len(caps.ExceptionBreakpointFilters))
+		for _, f := range caps.ExceptionBreakpointFilters {
+			filters = append(filters, f.Filter)
+		}
+		fmt.Fprintf(&b, "\n  exceptionBreakpointFilters: %s", strings.Join(filters, ", "))
+	}
+	return b.String()
+}
+
+// SetExceptionBreakpoints configures exception breakpoint filters when supported by the adapter.
+func (s *Service) SetExceptionBreakpoints(ctx context.Context, p ExceptionBreakpointParams) (*BreakpointsResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	caps, err := s.router.Capabilities(sid)
+	if err != nil {
+		return nil, err
+	}
+	if len(p.Filters) > 0 && len(caps.ExceptionBreakpointFilters) == 0 && !boolCap(caps.SupportsExceptionFilterOptions) {
+		return nil, fmt.Errorf("session %d adapter does not advertise exception breakpoint filters", sid)
+	}
+	filters := p.Filters
+	if filters == nil {
+		filters = []string{}
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandSetExceptionBreakpointsRequest), map[string]any{
+		"filters": filters,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := &BreakpointsResult{SessionID: sid}
+	if len(resp.Envelope.Body) > 0 {
+		body, derr := dapwire.DecodeBody[dap.SetExceptionBreakpointsResponseBody](resp.Envelope)
+		if derr == nil {
+			for _, bp := range body.Breakpoints {
+				bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
+				if bp.Line != nil {
+					bv.Line = *bp.Line
+				}
+				if bp.ID != nil {
+					if vid, verr := s.router.Virtualize(sid, core.KindBreakpoint, core.DAPID(*bp.ID)); verr == nil {
+						bv.ID = vid
+					}
+				}
+				out.Breakpoints = append(out.Breakpoints, bv)
+			}
+		}
+	}
+	return out, nil
+}
+
+// ExceptionInfo returns details about the exception that stopped a thread when supported by the adapter.
+func (s *Service) ExceptionInfo(ctx context.Context, p ExceptionInfoParams) (*ExceptionInfoResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	caps, err := s.router.Capabilities(sid)
+	if err != nil {
+		return nil, err
+	}
+	if !boolCap(caps.SupportsExceptionInfoRequest) {
+		return nil, fmt.Errorf("session %d adapter does not support exceptionInfo", sid)
+	}
+	dapThread, _, err := s.resolveThread(ctx, sid, core.VirtualID(p.ThreadID.Int64()))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandExceptionInfoRequest), map[string]any{
+		"threadId": int32(dapThread),
+	})
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.ExceptionInfoResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	out := &ExceptionInfoResult{
+		SessionID:   sid,
+		ExceptionID: body.ExceptionId,
+		Description: body.Description,
+		BreakMode:   string(body.BreakMode),
+	}
+	if body.Details != nil {
+		out.TypeName = body.Details.TypeName
+		if out.TypeName == "" {
+			out.TypeName = body.Details.FullTypeName
+		}
+		out.Message = body.Details.Message
+		out.StackTrace = body.Details.StackTrace
+	}
+	return out, nil
+}
+
+// Disassemble returns disassembled instructions when supported by the adapter.
+func (s *Service) Disassemble(ctx context.Context, p DisassembleParams) (*DisassembleResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if p.MemoryReference == "" {
+		return nil, fmt.Errorf("memoryReference is required")
+	}
+	caps, err := s.router.Capabilities(sid)
+	if err != nil {
+		return nil, err
+	}
+	if !boolCap(caps.SupportsDisassembleRequest) {
+		return nil, fmt.Errorf("session %d adapter does not support disassemble", sid)
+	}
+	count := p.InstructionCount.Int()
+	if count <= 0 {
+		count = 32
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandDisassembleRequest), map[string]any{
+		"memoryReference":   p.MemoryReference,
+		"offset":            p.Offset.Int64(),
+		"instructionOffset": p.InstructionOffset.Int64(),
+		"instructionCount":  count,
+		"resolveSymbols":    p.ResolveSymbols,
+	})
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.DisassembleResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	out := &DisassembleResult{
+		SessionID:    sid,
+		Instructions: make([]InstructionView, 0, len(body.Instructions)),
+	}
+	for _, ins := range body.Instructions {
+		iv := InstructionView{
+			Address:     ins.Address,
+			Bytes:       ins.InstructionBytes,
+			Instruction: ins.Instruction,
+			Symbol:      ins.Symbol,
+		}
+		if ins.Line != nil {
+			iv.Line = *ins.Line
+		}
+		if ins.Location != nil {
+			if ins.Location.Path != "" {
+				iv.File = ins.Location.Path
+			} else {
+				iv.File = ins.Location.Name
+			}
+		}
+		out.Instructions = append(out.Instructions, iv)
+	}
+	return out, nil
 }
 
 // Stop terminates or detaches a session.

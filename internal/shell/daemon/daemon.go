@@ -12,8 +12,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
 )
@@ -226,6 +229,8 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return rpcCall(ctx, raw, s.svc.Launch)
 	case "attach":
 		return rpcCall(ctx, raw, s.svc.Attach)
+	case "core":
+		return rpcCall(ctx, raw, s.svc.Core)
 	case "context":
 		return rpcCall(ctx, raw, s.svc.Context)
 	case "step":
@@ -241,6 +246,19 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return rpcCall(ctx, raw, s.svc.Evaluate)
 	case "breakpoint":
 		return rpcCall(ctx, raw, s.svc.SetBreakpoints)
+	case "set_variable":
+		return rpcCall(ctx, raw, s.svc.SetVariable)
+	case "info":
+		return rpcCall(ctx, raw, func(c context.Context, p workflow.InfoParams) (map[string]string, error) {
+			msg, err := s.svc.Info(c, p)
+			return map[string]string{"message": msg}, err
+		})
+	case "exception_breakpoints":
+		return rpcCall(ctx, raw, s.svc.SetExceptionBreakpoints)
+	case "exception_info":
+		return rpcCall(ctx, raw, s.svc.ExceptionInfo)
+	case "disassemble":
+		return rpcCall(ctx, raw, s.svc.Disassemble)
 	case "stop":
 		return rpcCall(ctx, raw, func(c context.Context, p workflow.StopParams) (map[string]string, error) {
 			msg, err := s.svc.Stop(c, p)
@@ -294,4 +312,63 @@ func Call(ctx context.Context, socketPath, method string, params, out any) error
 		return json.Unmarshal(resp.Result, out)
 	}
 	return nil
+}
+
+// EnsureRunning pings the daemon at socketPath and, if unreachable, spawns a
+// detached daemon process using spawnCmd and waits until it responds to ping.
+func EnsureRunning(ctx context.Context, socketPath string, spawnCmd func(socketPath string) (*exec.Cmd, error)) error {
+	if socketPath == "" {
+		socketPath = DefaultSocketPath()
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	err := Call(pingCtx, socketPath, "ping", nil, nil)
+	cancel()
+	if err == nil {
+		return nil
+	}
+	if spawnCmd == nil {
+		return fmt.Errorf("daemon not running at %s: %w", socketPath, err)
+	}
+	cmd, err := spawnCmd(socketPath)
+	if err != nil {
+		return fmt.Errorf("prepare daemon spawn: %w", err)
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err == nil {
+		cmd.Stdin = devNull
+		cmd.Stdout = devNull
+		cmd.Stderr = devNull
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		if devNull != nil {
+			_ = devNull.Close()
+		}
+		return fmt.Errorf("spawn daemon: %w", err)
+	}
+	if devNull != nil {
+		_ = devNull.Close()
+	}
+	// Release child so the CLI can exit immediately while the daemon stays alive.
+	_ = cmd.Process.Release()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer waitCancel()
+	backoff := 25 * time.Millisecond
+	for {
+		pctx, pcancel := context.WithTimeout(waitCtx, 250*time.Millisecond)
+		perr := Call(pctx, socketPath, "ping", nil, nil)
+		pcancel()
+		if perr == nil {
+			return nil
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("daemon did not become ready at %s: %w", socketPath, perr)
+		case <-time.After(backoff):
+			if backoff < 150*time.Millisecond {
+				backoff += 25 * time.Millisecond
+			}
+		}
+	}
 }

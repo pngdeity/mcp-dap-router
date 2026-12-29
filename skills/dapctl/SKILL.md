@@ -1,0 +1,46 @@
+---
+name: dapctl
+description: Interactive, multi-session polyglot debugging (.NET/C#, C/C++/GDB, Go/Delve, Bash) using the verified mcp-dap-router daemon via the zero-context-tax dapctl CLI.
+---
+
+# `dapctl` — interactive DAP debugging
+
+Use `dapctl` when you need stateful interactive stepping, live process attach, non-CLI runtimes (`.NET` via `netcoredbg`), or simultaneous multi-process/polyglot debugging. For simple one-shot native checks, prefer failing tests, logs, or `gdb -batch`.
+
+## Core rules
+
+- **Auto-spawn:** `launch`, `attach`, and `core` automatically start the detached Unix-socket daemon (`0600`) when no socket is listening. Pass `--no-autospawn` if you want to fail fast instead.
+- **VirtualIDs only:** Every `sessionId`, `threadId`, `frameId`, `variablesReference`, and breakpoint ID returned by `dapctl` is virtualized and epoch-scoped. Always pass those IDs back verbatim.
+- **JSON piping:** Pass `--json` and pipe through `jq` to extract fields cleanly without flooding context.
+- **Capabilities first:** Run `dapctl info --session <id> --type capabilities` before calling `exception-bp`, `exception-info`, or `disassemble`.
+- **Clean up:** Call `dapctl stop --session <id>` per session and `dapctl shutdown` when done.
+
+## Single-session `.NET` example
+
+```bash
+dotnet build -c Debug -o /tmp/app ./MyApp.csproj
+dapctl launch --debugger dotnet --mode binary --path /tmp/app/MyApp.dll \
+  --break "$PWD/Program.cs:28" --full
+dapctl eval --session 1 --frame <frameId> --expr "sum * 2"
+dapctl step --session 1 --mode over
+dapctl continue --session 1
+dapctl stop --session 1
+```
+
+## Polyglot multi-session example (C/GDB + `.NET`/netcoredbg)
+
+```bash
+C_JSON=$(dapctl launch --debugger gdb --mode binary --path ./worker --break "$PWD/worker.c:30" --json)
+CS_JSON=$(dapctl launch --debugger dotnet --mode binary --path /tmp/app/MyApp.dll --break "$PWD/Program.cs:28" --json)
+dapctl sessions
+dapctl eval --session "$(jq -r .sessionId <<<"$C_JSON")" --frame "$(jq -r .topFrame.id <<<"$C_JSON")" --expr "local.x"
+dapctl eval --session "$(jq -r .sessionId <<<"$CS_JSON")" --frame "$(jq -r .topFrame.id <<<"$CS_JSON")" --expr "product"
+dapctl stop --session "$(jq -r .sessionId <<<"$C_JSON")"
+# Session 2 (.NET) remains live and unaffected.
+dapctl stop --session "$(jq -r .sessionId <<<"$CS_JSON")"
+dapctl shutdown
+```
+
+## Subcommands
+
+`launch`, `attach`, `core`, `sessions`, `context`, `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`, `exception-info`, `disassemble`, `stop`, `shutdown`, `daemon`.

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,6 +146,51 @@ func TestDaemonRoundTripOverUnixSocket(t *testing.T) {
 	var stopMsg map[string]string
 	if err := Call(ctx, sock, "stop", workflow.StopParams{SessionID: workflow.FlexInt(launched.SessionID)}, &stopMsg); err != nil {
 		t.Fatalf("stop: %v", err)
+	}
+	if err := Call(ctx, sock, "shutdown", nil, nil); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not shut down cleanly")
+	}
+}
+
+func TestDaemonInfoAndEnsureRunning(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "autospawn.sock")
+	svc := workflow.New(router.New(), fakeWorkflowFactory())
+	srv := New(svc, sock)
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	// Already running: EnsureRunning must return nil without calling spawnCmd.
+	called := false
+	if err := EnsureRunning(ctx, sock, func(string) (*exec.Cmd, error) {
+		called = true
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("EnsureRunning on live daemon: %v", err)
+	}
+	if called {
+		t.Fatal("expected spawnCmd not called when daemon already responds to ping")
+	}
+
+	var launched workflow.StopResult
+	if err := Call(ctx, sock, "launch", workflow.LaunchParams{Mode: "binary", Path: "/tmp/a.out", StopOnEntry: true}, &launched); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	var infoMsg map[string]string
+	if err := Call(ctx, sock, "info", workflow.InfoParams{SessionID: workflow.FlexInt(launched.SessionID), Type: "capabilities"}, &infoMsg); err != nil {
+		t.Fatalf("info capabilities: %v", err)
+	}
+	if !strings.Contains(infoMsg["message"], "supportsConfigurationDoneRequest: true") {
+		t.Fatalf("unexpected info message: %q", infoMsg["message"])
 	}
 	if err := Call(ctx, sock, "shutdown", nil, nil); err != nil {
 		t.Fatalf("shutdown: %v", err)
