@@ -2,9 +2,13 @@ package workflow
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,5 +146,133 @@ func TestDelveSingleSessionEndToEnd(t *testing.T) {
 	cont, err := svc.Continue(ctx, ContinueParams{SessionID: FlexInt(res.SessionID)})
 	if err != nil || !cont.Terminated {
 		t.Fatalf("expected delve session to terminate on continue, got res=%+v err=%v", cont, err)
+	}
+}
+
+func TestDelveConditionalWatchpointReadMemoryAndEnvEndToEnd(t *testing.T) {
+	dlvPath := requireDelve(t)
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "main.go")
+	bin := filepath.Join(tmp, "m1dlv")
+	code := `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	envVal := os.Getenv("MCP_DAP_TEST_ENV")
+	buf := []byte{0x44, 0x33, 0x22, 0x11}
+	var watched uint32 = 0x11223344
+	sum := 0
+	for i := 0; i < 10; i++ {
+		sum += i
+	}
+	watched = 0x55667788
+	fmt.Println(envVal, sum, watched, buf)
+}
+`
+	if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	if out, err := exec.Command("go", "build", "-trimpath=false", "-gcflags=all=-N -l", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("go build m1dlv: %v\n%s", err, out)
+	}
+	bpLine := lineOf(t, code, "sum += i")
+
+	r := router.New()
+	svc := New(r, nil)
+	defer r.CloseAll(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res, err := svc.Launch(ctx, LaunchParams{
+		Debugger:  "delve",
+		Mode:      "binary",
+		Path:      bin,
+		DelvePath: dlvPath,
+		Env:       map[string]string{"MCP_DAP_TEST_ENV": "hello_dlv"},
+		Breakpoints: []BreakpointSpec{{
+			File:      src,
+			Line:      FlexInt(bpLine),
+			Condition: "i == 6",
+		}},
+		FullContext: true,
+	})
+	if err != nil {
+		t.Fatalf("Launch delve: %v", err)
+	}
+	if res.Terminated || res.TopFrame == nil || res.Context == nil {
+		t.Fatalf("expected live stop with context, got %+v", res)
+	}
+	sid := FlexInt(res.SessionID)
+	fvid := FlexInt(res.TopFrame.ID)
+
+	evalI, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "i", FrameID: &fvid})
+	if err != nil || evalI.Result != "6" {
+		t.Fatalf("expected conditional stop at i == 6, got res=%+v err=%v", evalI, err)
+	}
+	evalEnv, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "envVal", FrameID: &fvid})
+	if err != nil || !strings.Contains(evalEnv.Result, "hello_dlv") {
+		t.Fatalf("expected MCP_DAP_TEST_ENV=hello_dlv, got res=%+v err=%v", evalEnv, err)
+	}
+
+	// ReadMemory using the memoryReference surfaced on slice variable buf.
+	// Delve v1.28.0 registers opaque memoryReference tokens for slices and strings.
+	var memRef string
+	for _, sc := range res.Context.Scopes {
+		for _, v := range sc.Variables {
+			if v.Name == "buf" && v.MemoryReference != "" {
+				memRef = v.MemoryReference
+			}
+		}
+	}
+	if memRef == "" {
+		t.Fatalf("expected non-empty MemoryReference on slice variable buf:\n%s", res.Context.FormatText())
+	}
+	mem, err := svc.ReadMemory(ctx, ReadMemoryParams{SessionID: sid, MemoryReference: memRef, Count: 4})
+	if err != nil {
+		t.Fatalf("ReadMemory(buf=%s): %v", memRef, err)
+	}
+	if err != nil {
+		t.Fatalf("ReadMemory(watched=%s): %v", memRef, err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(mem.DataBase64)
+	if err != nil || len(raw) != 4 {
+		t.Fatalf("unexpected readMemory bytes: len=%d err=%v mem=%+v", len(raw), err, mem)
+	}
+	if got := binary.LittleEndian.Uint32(raw); got != 0x11223344 || mem.HexDump == "" {
+		t.Fatalf("expected 0x11223344 from ReadMemory, got 0x%08x dump=%q", got, mem.HexDump)
+	}
+
+	// Set a write watchpoint on watched and continue until it mutates.
+	info, err := svc.DataBreakpointInfo(ctx, DataBreakpointInfoParams{
+		SessionID: sid,
+		Name:      "watched",
+		FrameID:   &fvid,
+	})
+	if err != nil || !info.Available || info.DataID == "" {
+		t.Fatalf("DataBreakpointInfo(watched): %+v err=%v", info, err)
+	}
+	if _, err := svc.SetDataBreakpoints(ctx, SetDataBreakpointsParams{
+		SessionID:   sid,
+		Breakpoints: []DataBreakpointSpec{{DataID: info.DataID, AccessType: "write"}},
+	}); err != nil {
+		t.Fatalf("SetDataBreakpoints(watched): %v", err)
+	}
+	wpStop, err := svc.Continue(ctx, ContinueParams{SessionID: sid})
+	if err != nil || wpStop.Terminated || wpStop.TopFrame == nil {
+		t.Fatalf("expected watchpoint stop on watched mutation, got res=%+v err=%v", wpStop, err)
+	}
+	wpFrame := FlexInt(wpStop.TopFrame.ID)
+	afterEval, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "watched", FrameID: &wpFrame})
+	if err != nil || (!strings.Contains(afterEval.Result, "1432778632") && !strings.Contains(strings.ToLower(afterEval.Result), "55667788")) {
+		t.Fatalf("expected watched == 0x55667788 after watchpoint stop (line %d reason %q), got res=%+v err=%v",
+			wpStop.TopFrame.Line, wpStop.Reason, afterEval, err)
+	}
+	if _, err := svc.Stop(ctx, StopParams{SessionID: sid}); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }

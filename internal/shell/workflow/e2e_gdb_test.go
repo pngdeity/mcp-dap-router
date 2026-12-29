@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
@@ -329,5 +331,113 @@ func TestGDBRestartBumpsEpochAndRejectsStaleHandles(t *testing.T) {
 	})
 	if err != nil || !strings.Contains(evalRes.Result, "13") {
 		t.Fatalf("Evaluate after restart failed: res=%+v err=%v", evalRes, err)
+	}
+}
+
+func lineOf(t *testing.T, src, needle string) int {
+	t.Helper()
+	for i, line := range strings.Split(src, "\n") {
+		if strings.Contains(line, needle) {
+			return i + 1
+		}
+	}
+	t.Fatalf("needle %q not found in source:\n%s", needle, src)
+	return 0
+}
+
+func TestGDBEnvConditionalBreakpointAndReadMemoryEndToEnd(t *testing.T) {
+	requireGDBAndGCC(t)
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "m1.c")
+	bin := filepath.Join(tmp, "m1")
+	code := `#include <stdio.h>
+#include <stdlib.h>
+
+volatile unsigned int magic = 0x11223344u;
+
+int main(void) {
+    const char *env_val = getenv("MCP_DAP_TEST_ENV");
+    const char *path_val = getenv("PATH");
+    int sum = 0;
+    for (int i = 0; i < 10; i++) {
+        sum += i;
+    }
+    printf("%s %s %d %u\n", env_val ? env_val : "", path_val ? "ok" : "missing", sum, magic);
+    return 0;
+}
+`
+	if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
+		t.Fatalf("write m1.c: %v", err)
+	}
+	if out, err := exec.Command("gcc", "-g", "-O0", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("gcc m1.c: %v\n%s", err, out)
+	}
+	bpLine := lineOf(t, code, "sum += i;")
+
+	r := router.New()
+	svc := New(r, nil)
+	defer r.CloseAll(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	res, err := svc.Launch(ctx, LaunchParams{
+		Debugger: "gdb",
+		Mode:     "binary",
+		Path:     bin,
+		Env:      map[string]string{"MCP_DAP_TEST_ENV": "hello_gdb"},
+		Breakpoints: []BreakpointSpec{{
+			File:      src,
+			Line:      FlexInt(bpLine),
+			Condition: "i == 7",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	if res.Terminated || res.TopFrame == nil {
+		t.Fatalf("expected live stop on conditional breakpoint, got %+v", res)
+	}
+	sid := FlexInt(res.SessionID)
+	fvid := FlexInt(res.TopFrame.ID)
+
+	evalI, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "i", FrameID: &fvid})
+	if err != nil || strings.TrimSpace(evalI.Result) != "7" {
+		t.Fatalf("expected conditional stop at i == 7, got res=%+v err=%v", evalI, err)
+	}
+	evalEnv, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "env_val", FrameID: &fvid})
+	if err != nil || !strings.Contains(evalEnv.Result, "hello_gdb") {
+		t.Fatalf("expected MCP_DAP_TEST_ENV=hello_gdb, got res=%+v err=%v", evalEnv, err)
+	}
+	evalPath, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "path_val != 0", FrameID: &fvid})
+	if err != nil || (!strings.Contains(evalPath.Result, "1") && !strings.Contains(strings.ToLower(evalPath.Result), "true")) {
+		t.Fatalf("expected inherited PATH to remain non-NULL, got res=%+v err=%v", evalPath, err)
+	}
+
+	caps, err := r.Capabilities(res.SessionID)
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if boolCap(caps.SupportsReadMemoryRequest) {
+		addrEval, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "&magic", FrameID: &fvid})
+		if err != nil {
+			t.Fatalf("Evaluate(&magic): %v", err)
+		}
+		memRef := strings.Fields(addrEval.Result)[0]
+		mem, err := svc.ReadMemory(ctx, ReadMemoryParams{SessionID: sid, MemoryReference: memRef, Count: 4})
+		if err != nil {
+			t.Fatalf("ReadMemory(&magic=%s): %v", memRef, err)
+		}
+		raw, err := base64.StdEncoding.DecodeString(mem.DataBase64)
+		if err != nil || len(raw) != 4 {
+			t.Fatalf("unexpected readMemory bytes: len=%d err=%v mem=%+v", len(raw), err, mem)
+		}
+		got := binary.LittleEndian.Uint32(raw)
+		if got != 0x11223344 || mem.HexDump == "" {
+			t.Fatalf("expected 0x11223344 from ReadMemory, got 0x%08x dump=%q", got, mem.HexDump)
+		}
+	}
+	if _, err := svc.Stop(ctx, StopParams{SessionID: sid}); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }

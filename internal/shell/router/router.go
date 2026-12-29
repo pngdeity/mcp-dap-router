@@ -60,12 +60,27 @@ type ResponseFrame struct {
 //nolint:revive // kept as RouterEvent for clarity in cross-package event streams.
 type RouterEvent struct {
 	ServerID  core.ServerID   `json:"serverId"`
+	ParentID  core.ServerID   `json:"parentId,omitempty"`
 	Epoch     core.Epoch      `json:"epoch"`
 	Event     string          `json:"event"`
 	Seq       uint64          `json:"seq"`
 	Body      json.RawMessage `json:"body,omitempty"`
 	ThreadVID core.VirtualID  `json:"threadId,omitempty"`
 }
+
+// ReverseRequest captures an adapter-initiated DAP request frame (such as
+// startDebugging or runInTerminal).
+type ReverseRequest struct {
+	ServerID  core.ServerID
+	Epoch     core.Epoch
+	Seq       int32
+	Command   dap.Command
+	Arguments json.RawMessage
+}
+
+// ReverseRequestHandler handles an adapter-initiated DAP request and returns
+// an optional response body or error.
+type ReverseRequestHandler func(ctx context.Context, req ReverseRequest) (body any, err error)
 
 // OutputEntry records one captured OutputEvent line from an adapter.
 type OutputEntry struct {
@@ -77,6 +92,7 @@ type OutputEntry struct {
 // SessionInfo summarizes one managed adapter for inspection.
 type SessionInfo struct {
 	ServerID      core.ServerID  `json:"serverId"`
+	ParentID      core.ServerID  `json:"parentId,omitempty"`
 	Epoch         core.Epoch     `json:"epoch"`
 	AdapterID     string         `json:"adapterId"`
 	Phase         Phase          `json:"phase"`
@@ -90,9 +106,10 @@ type SessionInfo struct {
 }
 
 const (
-	maxOutputEntries = 200
-	maxEventHistory  = 128
-	cancelTimeout    = 2 * time.Second
+	maxOutputEntries      = 200
+	maxEventHistory       = 128
+	cancelTimeout         = 2 * time.Second
+	reverseRequestTimeout = 30 * time.Second
 )
 
 type sequencedEvent struct {
@@ -118,6 +135,7 @@ type managedServer struct {
 	orphanDrops atomic.Uint64
 
 	mu            sync.Mutex
+	parentID      core.ServerID
 	epoch         core.Epoch
 	phase         Phase
 	capabilities  dap.Capabilities
@@ -182,6 +200,7 @@ func (s *managedServer) info() SessionInfo {
 	defer s.mu.Unlock()
 	return SessionInfo{
 		ServerID:      s.id,
+		ParentID:      s.parentID,
 		Epoch:         s.epoch,
 		AdapterID:     s.backend.AdapterID(),
 		Phase:         s.phase,
@@ -378,11 +397,76 @@ func (s *managedServer) pump() {
 		case "event":
 			s.handleEvent(env, raw)
 
+		case "request":
+			s.handleReverseRequest(env)
+
 		default:
-			// Reverse requests or unknown frame types do not block the pump.
+			// Unknown frame types do not block the pump.
 			s.orphanDrops.Add(1)
 		}
 	}
+}
+
+func (s *managedServer) handleReverseRequest(env dapwire.Envelope) {
+	s.mu.Lock()
+	epoch := s.epoch
+	s.mu.Unlock()
+
+	s.router.mu.Lock()
+	handler := s.router.reverseHandler
+	s.router.mu.Unlock()
+
+	// Dispatch asynchronously so a slow reverse request (e.g., startDebugging)
+	// can never stall the adapter pump (OutboxDrains liveness).
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), reverseRequestTimeout)
+		defer cancel()
+		stopWatch := make(chan struct{})
+		defer close(stopWatch)
+		go func() {
+			select {
+			case <-s.done:
+				cancel()
+			case <-stopWatch:
+			}
+		}()
+
+		var (
+			body any
+			err  error
+		)
+		if handler == nil {
+			err = fmt.Errorf("unsupported reverse request %q", env.Command)
+		} else {
+			body, err = handler(ctx, ReverseRequest{
+				ServerID:  s.id,
+				Epoch:     epoch,
+				Seq:       env.Seq,
+				Command:   dap.Command(env.Command),
+				Arguments: env.Arguments,
+			})
+		}
+
+		s.pendingMu.Lock()
+		if s.dead {
+			s.pendingMu.Unlock()
+			return
+		}
+		s.nextSeq++
+		respSeq := s.nextSeq
+		s.pendingMu.Unlock()
+
+		success := err == nil
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+			body = nil
+		}
+		payload, merr := dapwire.BuildResponse(respSeq, env.Seq, env.Command, success, errMsg, body)
+		if merr == nil {
+			_ = s.conn.WriteRaw(payload)
+		}
+	}()
 }
 
 func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
@@ -467,6 +551,7 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 	s.eventSeq++
 	evSeq := s.eventSeq
 	epoch := s.epoch
+	parentID := s.parentID
 	s.events = append(s.events, sequencedEvent{seq: evSeq, env: env, raw: raw})
 	if len(s.events) > maxEventHistory {
 		s.events = s.events[len(s.events)-maxEventHistory:]
@@ -479,6 +564,7 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 	sanitizedBody := s.sanitizeEventBody(evName, typedBody)
 	s.router.broadcast(RouterEvent{
 		ServerID:  s.id,
+		ParentID:  parentID,
 		Epoch:     epoch,
 		Event:     env.Event,
 		Seq:       evSeq,
@@ -646,11 +732,13 @@ func (s *managedServer) handleReadFailure(err error) {
 	if !wasStopped {
 		s.mu.Lock()
 		epoch := s.epoch
+		parentID := s.parentID
 		evSeq := s.eventSeq + 1
 		s.eventSeq = evSeq
 		s.mu.Unlock()
 		s.router.broadcast(RouterEvent{
 			ServerID: s.id,
+			ParentID: parentID,
 			Epoch:    epoch,
 			Event:    "adapter_crashed",
 			Seq:      evSeq,
@@ -690,13 +778,80 @@ func (s *managedServer) closeTransport() {
 // backend DAP adapters using internal/core.Table for verified ID virtualization
 // and epoch-based stale-handle rejection.
 type Router struct {
-	mu      sync.Mutex
-	table   *core.Table
-	servers map[core.ServerID]*managedServer
+	mu             sync.Mutex
+	table          *core.Table
+	servers        map[core.ServerID]*managedServer
+	reverseHandler ReverseRequestHandler
 
 	subMu  sync.Mutex
 	nextID uint64
 	subs   map[uint64]chan RouterEvent
+}
+
+// SetReverseRequestHandler registers the handler invoked asynchronously for
+// adapter-initiated DAP reverse requests.
+func (r *Router) SetReverseRequestHandler(h ReverseRequestHandler) {
+	r.mu.Lock()
+	r.reverseHandler = h
+	r.mu.Unlock()
+}
+
+// SetParent links childID to parentID (used for startDebugging child sessions).
+func (r *Router) SetParent(childID, parentID core.ServerID) error {
+	srv, err := r.server(childID)
+	if err != nil {
+		return err
+	}
+	srv.mu.Lock()
+	srv.parentID = parentID
+	srv.mu.Unlock()
+	return nil
+}
+
+// ParentID returns the parent ServerID for serverID, or 0 if unparented or unknown.
+func (r *Router) ParentID(serverID core.ServerID) core.ServerID {
+	r.mu.Lock()
+	srv := r.servers[serverID]
+	r.mu.Unlock()
+	if srv == nil {
+		return 0
+	}
+	srv.mu.Lock()
+	pid := srv.parentID
+	srv.mu.Unlock()
+	return pid
+}
+
+// EmitChildStarted broadcasts a child_session_started RouterEvent when a
+// startDebugging reverse request spawns a linked child session.
+func (r *Router) EmitChildStarted(parentID, childID core.ServerID, request string) {
+	r.mu.Lock()
+	srv := r.servers[childID]
+	r.mu.Unlock()
+	var (
+		epoch core.Epoch
+		evSeq uint64
+	)
+	if srv != nil {
+		srv.mu.Lock()
+		epoch = srv.epoch
+		srv.eventSeq++
+		evSeq = srv.eventSeq
+		srv.mu.Unlock()
+	}
+	body, _ := json.Marshal(map[string]any{
+		"childSessionId":  childID,
+		"parentSessionId": parentID,
+		"request":         request,
+	})
+	r.broadcast(RouterEvent{
+		ServerID: childID,
+		ParentID: parentID,
+		Epoch:    epoch,
+		Event:    "child_session_started",
+		Seq:      evSeq,
+		Body:     body,
+	})
 }
 
 // New creates a new Router backed by a fresh pure core.Table.

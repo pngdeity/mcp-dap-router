@@ -242,3 +242,84 @@ func TestBackendCwdOverridesAndResolveDelvePath(t *testing.T) {
 		t.Fatalf("ResolveDelvePath env: got=%q err=%v", got, err)
 	}
 }
+
+func TestBackendEnvAndRemoteAttach(t *testing.T) {
+	t.Setenv("MCP_DAP_BASE_ENV", "inherited")
+	overrides := map[string]string{"FOO": "bar"}
+
+	g := &GDBBackend{Env: overrides, Target: "127.0.0.1:1234"}
+	gLaunch, err := g.LaunchArgs("binary", "/a.out", false, nil)
+	if err != nil {
+		t.Fatalf("GDB LaunchArgs: %v", err)
+	}
+	gEnv, ok := gLaunch["env"].(map[string]string)
+	if !ok || gEnv["FOO"] != "bar" || gEnv["MCP_DAP_BASE_ENV"] != "inherited" {
+		t.Fatalf("expected GDB env merge to preserve inherited env, got %#v", gLaunch["env"])
+	}
+	gAttach, err := g.AttachArgs(0, "/a.out", false)
+	if err != nil || gAttach["target"] != "127.0.0.1:1234" || gAttach["pid"] != nil {
+		t.Fatalf("unexpected GDB remote attach args: %#v err=%v", gAttach, err)
+	}
+
+	d := &DelveBackend{Env: overrides, RemoteAddr: "127.0.0.1:2345"}
+	dLaunch, err := d.LaunchArgs("binary", "/app", false, nil)
+	if err != nil {
+		t.Fatalf("Delve LaunchArgs: %v", err)
+	}
+	if dEnv, ok := dLaunch["env"].(map[string]string); !ok || dEnv["FOO"] != "bar" {
+		t.Fatalf("unexpected Delve env: %#v", dLaunch["env"])
+	}
+	dAttach, err := d.AttachArgs(0, "/app", true)
+	if err != nil || dAttach["mode"] != "remote" || dAttach["processId"] != nil {
+		t.Fatalf("unexpected Delve remote attach args: %#v err=%v", dAttach, err)
+	}
+
+	bGo := &BashBackend{BinaryPath: "/mock/sda", Env: overrides}
+	bgLaunch, err := bGo.LaunchArgs("source", "/s.sh", false, nil)
+	if err != nil {
+		t.Fatalf("Bash go LaunchArgs: %v", err)
+	}
+	if bEnv, ok := bgLaunch["env"].(map[string]string); !ok || bEnv["FOO"] != "bar" {
+		t.Fatalf("unexpected Bash go env: %#v", bgLaunch["env"])
+	}
+
+	bNode := &BashBackend{Env: overrides}
+	bnLaunch, err := bNode.LaunchArgs("source", "/s.sh", false, nil)
+	if err != nil {
+		t.Fatalf("Bash node LaunchArgs: %v", err)
+	}
+	if bEnv, ok := bnLaunch["env"].(map[string]string); !ok || bEnv["FOO"] != "bar" {
+		t.Fatalf("unexpected Bash node env: %#v", bnLaunch["env"])
+	}
+
+	ncd := &NetCoreDbgBackend{Env: overrides}
+	nLaunch, err := ncd.LaunchArgs("binary", "/tmp/app/HelloWorld.dll", false, nil)
+	if err != nil {
+		t.Fatalf("NetCoreDbg LaunchArgs: %v", err)
+	}
+	if nEnv, ok := nLaunch["env"].(map[string]string); !ok || nEnv["FOO"] != "bar" {
+		t.Fatalf("unexpected NetCoreDbg env: %#v", nLaunch["env"])
+	}
+
+	// Verify DelveBackend.Spawn dials RemoteAddr directly without spawning dlv.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr == nil {
+			accepted <- struct{}{}
+			_ = conn.Close()
+		}
+	}()
+	remote := &DelveBackend{RemoteAddr: ln.Addr().String()}
+	rwc, err := remote.Spawn(context.Background(), io.Discard)
+	if err != nil {
+		t.Fatalf("Delve remote Spawn: %v", err)
+	}
+	defer rwc.Close()
+	<-accepted
+}

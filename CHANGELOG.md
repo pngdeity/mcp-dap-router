@@ -11,13 +11,27 @@
 
 ### Added
 
+- Non-blocking DAP reverse-request handling in `dapwire` and `router` (with
+  clean `success: false` rejection for unsupported requests such as
+  `runInTerminal`), plus `startDebugging` child-session spawning with
+  `ParentID` lineage, breakpoint inheritance, `child_session_started` events,
+  and inherited MCP `ServerSession` ownership.
+- Launch `Env` overrides across all backends (merging `os.Environ()` for GDB
+  because `launch.py` clears env when `env` is set) and remote `Attach`
+  (`host`/`port`/`target`, including direct TCP dial for Delve).
+- Capability-gated conditional breakpoints, hit counts, and logpoints
+  (`condition`, `hitCondition`, `logMessage`), watchpoints / data breakpoints
+  (`debug_data_breakpoint_info` / `dapctl data-bp-info` and
+  `debug_data_breakpoints` / `dapctl data-bp`), memory inspection
+  (`debug_read_memory` / `dapctl read-memory` with hex+ASCII dump), and
+  `MemoryReference` / `InstructionPointerReference` surfacing across MCP
+  (`21` tools + `2` prompts), daemon RPCs, and `dapctl`.
 - `.NET` / C# backend (`adapter.NetCoreDbgBackend`) using `Samsung/netcoredbg`
   with live `.NET 10` single-session, exception info, and polyglot GDB+`.NET`
   multi-session isolation E2E tests.
 - Capability-gated `SetExceptionBreakpoints`, `ExceptionInfo`, `Disassemble`,
   `Info("capabilities")`, and virtualized `StopResult.HitBreakpointIDs` in
-  `internal/shell/workflow`, exposed across MCP (`16` tools + `2` prompts) and
-  `dapctl`.
+  `internal/shell/workflow`.
 - Nested variable expansion (`debug_variables` / `dapctl vars`), in-place
   session restart with epoch bump (`debug_restart` / `dapctl restart`), source
   snippets in `Context`/`StopResult`, explicit `cwd` support on launch across

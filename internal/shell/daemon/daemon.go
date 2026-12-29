@@ -330,6 +330,12 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return rpcCall(ctx, raw, s.svc.ExceptionInfo)
 	case "disassemble":
 		return rpcCall(ctx, raw, s.svc.Disassemble)
+	case "data_breakpoint_info":
+		return rpcCall(ctx, raw, s.svc.DataBreakpointInfo)
+	case "data_breakpoints":
+		return rpcCall(ctx, raw, s.svc.SetDataBreakpoints)
+	case "read_memory":
+		return rpcCall(ctx, raw, s.svc.ReadMemory)
 	case "restart":
 		return rpcCall(ctx, raw, s.svc.Restart)
 	case "stop":

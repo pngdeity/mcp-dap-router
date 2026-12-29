@@ -17,6 +17,7 @@ type NetCoreDbgBackend struct {
 	NetCoreDbgPath string
 	DotNetPath     string
 	Cwd            string
+	Env            map[string]string
 
 	mu     sync.Mutex
 	stream *procRWC
@@ -132,6 +133,9 @@ func (b *NetCoreDbgBackend) LaunchArgs(mode, programPath string, stopOnEntry boo
 		"cwd":         cwd,
 		"stopAtEntry": stopOnEntry,
 		"console":     "internalConsole",
+	}
+	if len(b.Env) > 0 {
+		args["env"] = cloneEnv(b.Env)
 	}
 	if len(programArgs) > 0 {
 		args["args"] = programArgs

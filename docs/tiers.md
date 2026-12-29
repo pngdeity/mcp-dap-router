@@ -53,41 +53,57 @@ verifies compiled constants and behaviors at test time.
   `LaunchRequestArguments`/`AttachRequestArguments` remain open `map[string]any`.
   Verified by `internal/protocol/dap/dap_test.go`.
 - **Shell packages (`internal/shell/`):**
-  - `dapwire`: `Content-Length` framing, typed envelope/request/response helpers,
-    mutex-serialized writes.
+  - `dapwire`: `Content-Length` framing, typed envelope/request/response helpers
+    (including reverse-request `Arguments`), mutex-serialized writes.
   - `adapter`: clean `Spawn(ctx, stderr) (io.ReadWriteCloser, error)` + idempotent
-    `Close()` contract with per-session `Cwd` support for GDB (14/15 and 16+/18+
-    launch ordering), Delve (loopback-only TCP + `ResolveDelvePath`), Bash
-    (`shell-debug-adapter` and `vscode-bash-debug`), `.NET` (`netcoredbg`), and
-    `PipeBackend`.
+    `Close()` contract with per-session `Cwd` and `Env` (merging `os.Environ()`
+    for GDB) across GDB (14/15 and 16+/18+ launch ordering, plus remote
+    `Target`), Delve (loopback-only TCP, remote `RemoteAddr` attach, and
+    `ResolveDelvePath`), Bash (`shell-debug-adapter` and `vscode-bash-debug`),
+    `.NET` (`netcoredbg`), and `PipeBackend`.
   - `router`: atomic `pending[seq]` custody transport (`BoundaryCustodyFixed`),
-    single draining reader pump (`OutboxDrains`), per-server epoch/isolation
-    management (`CrossServerIsolation`), in-place `Respawn` with epoch bump,
+    non-blocking async reverse-request dispatch (`SetReverseRequestHandler`,
+    clean `success: false` rejection for unsupported requests), parent/child
+    session lineage (`ParentID` / `EmitChildStarted`), single draining reader
+    pump (`OutboxDrains`), per-server epoch/isolation management
+    (`CrossServerIsolation`), in-place `Respawn` with epoch bump,
     sanitized/virtualized `RouterEvent.Body`, and best-effort `cancel` on timeout.
-  - `workflow`: shared agent-ergonomic macro-operations (`Launch`, `Attach`,
-    `Core`, `Context` with source snippets, `Variables`, `Step`, `Continue`,
-    `Pause`, `Evaluate`, `SetBreakpoints`, `SetVariable`, `Info`,
-    `SetExceptionBreakpoints`, `ExceptionInfo`, `Disassemble`, `Restart`,
-    `Stop`, `ListSessions`), virtualized `HitBreakpointIDs`, `FlexInt`,
-    `OutputEvent` capture, and `PresentationHint` formatting.
-  - `mcp`: thin MCP server with 18 session-explicit tools, 2 prompts,
-    per-`ServerSession` ownership isolation, and write-serialized
-    `SerializedConn` / `NotifyTransport` emitting sanitized
-    `notifications/dap/event`.
+  - `workflow`: shared agent-ergonomic macro-operations (`Launch` with `Env`,
+    `Attach` local or remote, `Core`, `Context` with source snippets and
+    `InstructionPointerReference`, `Variables` with `MemoryReference`, `Step`,
+    `Continue`, `Pause`, `Evaluate` with `MemoryReference`, capability-gated
+    `SetBreakpoints` supporting `condition`/`hitCondition`/`logMessage`,
+    `SetVariable`, `Info`, `SetExceptionBreakpoints`, `ExceptionInfo`,
+    `Disassemble`, `DataBreakpointInfo`, `SetDataBreakpoints`, `ReadMemory`
+    with hex+ASCII dump, `Restart`, `Stop`, `ListSessions`), `startDebugging`
+    child-session spawning with breakpoint inheritance, virtualized
+    `HitBreakpointIDs`, `FlexInt`, `OutputEvent` capture, and
+    `PresentationHint` formatting.
+  - `mcp`: thin MCP server with 21 session-explicit tools, 2 prompts,
+    per-`ServerSession` ownership isolation (inherited by `startDebugging` child
+    sessions via `ownerOf`), and write-serialized `SerializedConn` /
+    `NotifyTransport` emitting sanitized `notifications/dap/event`.
   - `daemon`: Unix-socket (`0600`) newline-delimited JSON-RPC 2.0 server,
     client (honoring context deadlines), and detached `EnsureRunning` auto-spawn
     helper powering `cmd/dapctl` (`//go:build unix` until after v1.0).
 - **Binaries & skill:** `cmd/mcp-dap-router` (MCP stdio default + `--daemon`),
-  `cmd/dapctl` (full CLI parity with auto-spawn, `--cwd`, `--timeout`,
-  `--frame 0` forwarding, `vars`, `restart`), and `skills/dapctl/SKILL.md`.
-- **Tests:** custody defect/fix regression (`custody_test.go`), cross-server
-  isolation, event sanitization, `Respawn`, & stale epochs (`isolation_test.go`),
-  hang timeout & crash unblocking (`timeout_test.go`), concurrent MCP frame
-  serialization & multi-client ownership isolation (`connection_test.go`),
+  `cmd/dapctl` (full CLI parity with auto-spawn, `--cwd`, `--env`, remote
+  `attach`, conditional `bp`, `data-bp-info`, `data-bp`, `read-memory`,
+  `--timeout`, `--frame 0` forwarding, `vars`, `restart`), and
+  `skills/dapctl/SKILL.md`.
+- **Tests:** custody defect/fix & non-blocking reverse-request regression
+  (`custody_test.go`), adapter `Env`/remote attach (`adapter_test.go`),
+  cross-server isolation, event sanitization, `Respawn`, & stale epochs
+  (`isolation_test.go`), hang timeout & crash unblocking (`timeout_test.go`),
+  concurrent MCP frame serialization, multi-client ownership &
+  `startDebugging` child ownership inheritance (`connection_test.go`),
   Unix-socket round-trip, deadline & auto-spawn (`daemon_test.go`), capability
-  gating (`capabilities_test.go`), `cmd/dapctl` & `cmd/mcp-dap-router` tests,
-  live GDB single-/multi-session/attach/restart E2E (`e2e_gdb_test.go`), live
-  Delve single-session/variables/restart E2E (`e2e_delve_test.go`), live
-  `.NET 10` (`netcoredbg`) single-session, variables, exception, and polyglot
-  GDB+`.NET` multi-session isolation E2E (`e2e_dotnet_test.go`), and Bash
-  workflow + real subprocess stdio E2E tests (`e2e_bash_test.go`).
+  gating, conditional/logpoint/data-BP/`readMemory`, `startDebugging`, and
+  unsupported reverse-request rejection (`capabilities_test.go`), `cmd/dapctl`
+  & `cmd/mcp-dap-router` tests, live GDB single-/multi-session/attach/restart/
+  env/conditional-BP/`readMemory` E2E (`e2e_gdb_test.go`), live Delve
+  single-session/variables/restart/env/conditional-BP/watchpoint/`readMemory`
+  E2E (`e2e_delve_test.go`), live `.NET 10` (`netcoredbg`) single-session,
+  variables, exception, and polyglot GDB+`.NET` multi-session isolation E2E
+  (`e2e_dotnet_test.go`), and Bash workflow + real subprocess stdio E2E tests
+  (`e2e_bash_test.go`).

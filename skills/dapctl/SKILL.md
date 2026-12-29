@@ -12,7 +12,9 @@ Use `dapctl` when you need stateful interactive stepping, live process attach, n
 - **Auto-spawn:** `launch`, `attach`, and `core` automatically start the detached Unix-socket daemon (`0600`) when no socket is listening. Pass `--no-autospawn` if you want to fail fast instead.
 - **VirtualIDs only:** Every `sessionId`, `threadId`, `frameId`, `variablesReference`, and breakpoint ID returned by `dapctl` is virtualized and epoch-scoped. Always pass those IDs back verbatim.
 - **JSON piping:** Pass `--json` and pipe through `jq` to extract fields cleanly without flooding context.
-- **Capabilities first:** Run `dapctl info --session <id> --type capabilities` before calling `exception-bp`, `exception-info`, or `disassemble`.
+- **Capabilities first:** Run `dapctl info --session <id> --type capabilities` before calling `exception-bp`, `exception-info`, `disassemble`, `data-bp-info`, `data-bp`, `read-memory`, or conditional/hit-count/logpoint `bp` flags.
+- **Env & remote attach:** Pass repeatable `--env KEY=VALUE` on `launch` (GDB preserves inherited process env), or attach remotely with `--host`, `--port`, or `--target` on `attach`.
+- **Breakpoints & watchpoints:** `bp` accepts `--condition`, `--hit-condition`, and `--log-message`. Use `data-bp-info` then `data-bp --data-id <id> --access-type write` (or `--clear`) for watchpoints, and `read-memory --memory-ref <ref> --count <n>` for hex+ASCII dumps.
 - **Relative paths & timeouts:** `launch`, `attach`, `core`, and `bp` resolve relative paths against your caller cwd (override with `--cwd` on `launch`), and RPC calls default to `--timeout 60s`.
 - **Nested inspection & restart:** Use `dapctl vars --session <id> --ref <ref>` to expand `[ref N]` structs/arrays/objects, and `dapctl restart --session <id>` to relaunch in place (bumping the epoch so prior handles fail with `ErrStaleEpoch`).
 - **Clean up:** Call `dapctl stop --session <id>` per session and `dapctl shutdown` when done.
@@ -45,4 +47,4 @@ dapctl shutdown
 
 ## Subcommands
 
-`launch`, `attach`, `core`, `sessions`, `context`, `vars`, `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`, `exception-info`, `disassemble`, `restart`, `stop`, `shutdown`, `daemon`.
+`launch`, `attach`, `core`, `sessions`, `context`, `vars`, `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`, `exception-info`, `disassemble`, `data-bp-info`, `data-bp`, `read-memory`, `restart`, `stop`, `shutdown`, `daemon`.

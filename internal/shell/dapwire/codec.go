@@ -25,6 +25,7 @@ type Envelope struct {
 	Seq        int32           `json:"seq"`
 	Type       string          `json:"type"`
 	Command    string          `json:"command,omitempty"`
+	Arguments  json.RawMessage `json:"arguments,omitempty"`
 	RequestSeq int32           `json:"request_seq,omitempty"`
 	Success    bool            `json:"success,omitempty"`
 	Message    string          `json:"message,omitempty"`

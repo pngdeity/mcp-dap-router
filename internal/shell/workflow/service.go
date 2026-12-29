@@ -6,17 +6,21 @@ package workflow
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/pngdeity/mcp-dap-router/internal/core"
 	"github.com/pngdeity/mcp-dap-router/internal/protocol/dap"
@@ -27,36 +31,43 @@ import (
 
 const defaultOpTimeout = 30 * time.Second
 
-// BreakpointSpec specifies a line or function breakpoint.
+// BreakpointSpec specifies a line or function breakpoint, optionally with
+// condition, hit count condition, or non-stopping logpoint message.
 type BreakpointSpec struct {
-	File     string  `json:"file,omitempty"`
-	Line     FlexInt `json:"line,omitempty"`
-	Function string  `json:"function,omitempty"`
+	File         string  `json:"file,omitempty"`
+	Line         FlexInt `json:"line,omitempty"`
+	Function     string  `json:"function,omitempty"`
+	Condition    string  `json:"condition,omitempty"`
+	HitCondition string  `json:"hitCondition,omitempty"`
+	LogMessage   string  `json:"logMessage,omitempty"`
 }
 
 // LaunchParams configures starting a debug session.
 type LaunchParams struct {
-	Debugger        string           `json:"debugger,omitempty"`
-	Mode            string           `json:"mode"`
-	Path            string           `json:"path"`
-	Cwd             string           `json:"cwd,omitempty"`
-	Args            []string         `json:"args,omitempty"`
-	Breakpoints     []BreakpointSpec `json:"breakpoints,omitempty"`
-	StopOnEntry     bool             `json:"stopOnEntry,omitempty"`
-	FullContext     bool             `json:"fullContext,omitempty"`
-	GDBPath         string           `json:"gdbPath,omitempty"`
-	DelvePath       string           `json:"delvePath,omitempty"`
-	Port            string           `json:"port,omitempty"`
-	BashBinaryPath  string           `json:"bashBinaryPath,omitempty"`
-	BashAdapterPath string           `json:"bashAdapterPath,omitempty"`
-	NodePath        string           `json:"nodePath,omitempty"`
-	NetCoreDbgPath  string           `json:"netcoredbgPath,omitempty"`
+	Debugger        string            `json:"debugger,omitempty"`
+	Mode            string            `json:"mode"`
+	Path            string            `json:"path"`
+	Cwd             string            `json:"cwd,omitempty"`
+	Env             map[string]string `json:"env,omitempty"`
+	Args            []string          `json:"args,omitempty"`
+	Breakpoints     []BreakpointSpec  `json:"breakpoints,omitempty"`
+	StopOnEntry     bool              `json:"stopOnEntry,omitempty"`
+	FullContext     bool              `json:"fullContext,omitempty"`
+	GDBPath         string            `json:"gdbPath,omitempty"`
+	DelvePath       string            `json:"delvePath,omitempty"`
+	Port            string            `json:"port,omitempty"`
+	BashBinaryPath  string            `json:"bashBinaryPath,omitempty"`
+	BashAdapterPath string            `json:"bashAdapterPath,omitempty"`
+	NodePath        string            `json:"nodePath,omitempty"`
+	NetCoreDbgPath  string            `json:"netcoredbgPath,omitempty"`
 }
 
-// AttachParams configures attaching to a live process.
+// AttachParams configures attaching to a live process or remote debug target.
 type AttachParams struct {
 	Debugger       string           `json:"debugger,omitempty"`
-	ProcessID      FlexInt          `json:"processId"`
+	ProcessID      FlexInt          `json:"processId,omitempty"`
+	Host           string           `json:"host,omitempty"`
+	Target         string           `json:"target,omitempty"`
 	Path           string           `json:"path,omitempty"`
 	Breakpoints    []BreakpointSpec `json:"breakpoints,omitempty"`
 	StopOnEntry    bool             `json:"stopOnEntry,omitempty"`
@@ -118,10 +129,14 @@ type EvaluateParams struct {
 // BreakpointParams sets line or function breakpoints (replacing per-file or
 // function list per DAP semantics, tracked per session).
 type BreakpointParams struct {
-	SessionID FlexInt  `json:"sessionId"`
-	File      string   `json:"file,omitempty"`
-	Lines     []int    `json:"lines,omitempty"`
-	Functions []string `json:"functions,omitzero"`
+	SessionID    FlexInt          `json:"sessionId"`
+	File         string           `json:"file,omitempty"`
+	Lines        []int            `json:"lines,omitempty"`
+	Functions    []string         `json:"functions,omitzero"`
+	Breakpoints  []BreakpointSpec `json:"breakpoints,omitempty"`
+	Condition    string           `json:"condition,omitempty"`
+	HitCondition string           `json:"hitCondition,omitempty"`
+	LogMessage   string           `json:"logMessage,omitempty"`
 }
 
 // SetVariableParams mutates a variable inside a virtualized variable container.
@@ -146,13 +161,14 @@ type StopParams struct {
 
 // FrameView is a client-visible stack frame carrying only VirtualIDs.
 type FrameView struct {
-	ID      core.VirtualID `json:"id"`
-	Name    string         `json:"name"`
-	File    string         `json:"file,omitempty"`
-	Line    int64          `json:"line"`
-	Column  int64          `json:"column"`
-	Subtle  bool           `json:"subtle,omitempty"`
-	Snippet []string       `json:"snippet,omitempty"`
+	ID                          core.VirtualID `json:"id"`
+	Name                        string         `json:"name"`
+	File                        string         `json:"file,omitempty"`
+	Line                        int64          `json:"line"`
+	Column                      int64          `json:"column"`
+	Subtle                      bool           `json:"subtle,omitempty"`
+	InstructionPointerReference string         `json:"instructionPointerReference,omitempty"`
+	Snippet                     []string       `json:"snippet,omitempty"`
 }
 
 // VariableView is a client-visible variable carrying only VirtualIDs.
@@ -161,6 +177,7 @@ type VariableView struct {
 	Value              string         `json:"value"`
 	Type               string         `json:"type,omitempty"`
 	Hint               string         `json:"hint,omitempty"`
+	MemoryReference    string         `json:"memoryReference,omitempty"`
 	VariablesReference core.VirtualID `json:"variablesReference,omitempty"`
 }
 
@@ -221,11 +238,15 @@ func (c *ContextResult) FormatText() string {
 			if v.Hint != "" {
 				hint = " [" + v.Hint + "]"
 			}
+			mem := ""
+			if v.MemoryReference != "" {
+				mem = fmt.Sprintf(" [mem %s]", v.MemoryReference)
+			}
 			ref := ""
 			if v.VariablesReference != 0 {
 				ref = fmt.Sprintf(" [ref %d]", v.VariablesReference)
 			}
-			fmt.Fprintf(&b, "  %s%s = %s%s%s\n", v.Name, typ, v.Value, hint, ref)
+			fmt.Fprintf(&b, "  %s%s = %s%s%s%s\n", v.Name, typ, v.Value, hint, mem, ref)
 		}
 	}
 	if len(c.Output) > 0 {
@@ -313,15 +334,20 @@ type EvaluateResult struct {
 	SessionID          core.ServerID  `json:"sessionId"`
 	Result             string         `json:"result"`
 	Type               string         `json:"type,omitempty"`
+	MemoryReference    string         `json:"memoryReference,omitempty"`
 	VariablesReference core.VirtualID `json:"variablesReference,omitempty"`
 }
 
 // FormatText renders EvaluateResult.
 func (e *EvaluateResult) FormatText() string {
+	out := e.Result
 	if e.Type != "" {
-		return fmt.Sprintf("%s (%s)", e.Result, e.Type)
+		out = fmt.Sprintf("%s (%s)", out, e.Type)
 	}
-	return e.Result
+	if e.MemoryReference != "" {
+		out = fmt.Sprintf("%s [mem %s]", out, e.MemoryReference)
+	}
+	return out
 }
 
 // BreakpointView holds one verified breakpoint with its VirtualID.
@@ -467,6 +493,90 @@ type VariablesParams struct {
 	Count              FlexInt `json:"count,omitempty"`
 }
 
+// DataBreakpointInfoParams queries whether a variable, expression, or address
+// supports a watchpoint / data breakpoint.
+type DataBreakpointInfoParams struct {
+	SessionID          FlexInt  `json:"sessionId"`
+	Name               string   `json:"name"`
+	VariablesReference *FlexInt `json:"variablesReference,omitempty"`
+	FrameID            *FlexInt `json:"frameId,omitempty"`
+	AsAddress          bool     `json:"asAddress,omitempty"`
+	Bytes              FlexInt  `json:"bytes,omitempty"`
+}
+
+// DataBreakpointInfoResult describes a potential data breakpoint returned by the adapter.
+type DataBreakpointInfoResult struct {
+	SessionID   core.ServerID `json:"sessionId"`
+	DataID      string        `json:"dataId,omitempty"`
+	Available   bool          `json:"available"`
+	Description string        `json:"description"`
+	AccessTypes []string      `json:"accessTypes,omitempty"`
+	CanPersist  bool          `json:"canPersist,omitempty"`
+}
+
+// FormatText renders DataBreakpointInfoResult concisely.
+func (r *DataBreakpointInfoResult) FormatText() string {
+	if !r.Available {
+		return fmt.Sprintf("Data breakpoint unavailable: %s", r.Description)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Data breakpoint available [dataId %s]: %s", r.DataID, r.Description)
+	if len(r.AccessTypes) > 0 {
+		fmt.Fprintf(&b, "\n  accessTypes: %s", strings.Join(r.AccessTypes, ", "))
+	}
+	if r.CanPersist {
+		b.WriteString("\n  canPersist: true")
+	}
+	return b.String()
+}
+
+// DataBreakpointSpec describes one watchpoint to install with SetDataBreakpoints.
+type DataBreakpointSpec struct {
+	DataID       string `json:"dataId"`
+	AccessType   string `json:"accessType,omitempty"`
+	Condition    string `json:"condition,omitempty"`
+	HitCondition string `json:"hitCondition,omitempty"`
+}
+
+// SetDataBreakpointsParams replaces all data breakpoints on a session.
+type SetDataBreakpointsParams struct {
+	SessionID   FlexInt              `json:"sessionId"`
+	Breakpoints []DataBreakpointSpec `json:"breakpoints"`
+}
+
+// ReadMemoryParams reads raw bytes from the debuggee's memory.
+type ReadMemoryParams struct {
+	SessionID       FlexInt `json:"sessionId"`
+	MemoryReference string  `json:"memoryReference"`
+	Offset          FlexInt `json:"offset,omitempty"`
+	Count           FlexInt `json:"count,omitempty"`
+}
+
+// ReadMemoryResult returns decoded memory bytes and a formatted hex+ASCII dump.
+type ReadMemoryResult struct {
+	SessionID       core.ServerID `json:"sessionId"`
+	Address         string        `json:"address"`
+	DataBase64      string        `json:"dataBase64,omitempty"`
+	HexDump         string        `json:"hexDump,omitempty"`
+	ByteCount       int           `json:"byteCount"`
+	UnreadableBytes int64         `json:"unreadableBytes,omitempty"`
+}
+
+// FormatText renders ReadMemoryResult concisely.
+func (r *ReadMemoryResult) FormatText() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session %d memory at %s (%d bytes", r.SessionID, r.Address, r.ByteCount)
+	if r.UnreadableBytes > 0 {
+		fmt.Fprintf(&b, ", %d unreadable", r.UnreadableBytes)
+	}
+	b.WriteString("):")
+	if r.HexDump != "" {
+		b.WriteByte('\n')
+		b.WriteString(r.HexDump)
+	}
+	return b.String()
+}
+
 // VariablesResult holds expanded child variables with virtualized references.
 type VariablesResult struct {
 	SessionID          core.ServerID  `json:"sessionId"`
@@ -487,11 +597,15 @@ func (r *VariablesResult) FormatText() string {
 		if v.Hint != "" {
 			hint = " [" + v.Hint + "]"
 		}
+		mem := ""
+		if v.MemoryReference != "" {
+			mem = fmt.Sprintf(" [mem %s]", v.MemoryReference)
+		}
 		ref := ""
 		if v.VariablesReference != 0 {
 			ref = fmt.Sprintf(" [ref %d]", v.VariablesReference)
 		}
-		fmt.Fprintf(&b, "\n  %s%s = %s%s%s", v.Name, typ, v.Value, hint, ref)
+		fmt.Fprintf(&b, "\n  %s%s = %s%s%s%s", v.Name, typ, v.Value, hint, mem, ref)
 	}
 	return b.String()
 }
@@ -509,8 +623,8 @@ type sessionMeta struct {
 	launchCmd           string
 	launchArgs          map[string]any
 	explicitStopOnEntry bool
-	lineBPs             map[string][]int
-	funcBPs             []string
+	lineBPs             map[string][]BreakpointSpec
+	funcBPs             []BreakpointSpec
 }
 
 // BackendConfig carries resolved backend options into a BackendFactory.
@@ -518,7 +632,10 @@ type BackendConfig struct {
 	Debugger        string
 	Mode            string
 	Cwd             string
+	Env             map[string]string
 	ProcessID       int
+	Host            string
+	RemoteTarget    string
 	GDBPath         string
 	DelvePath       string
 	Port            string
@@ -549,12 +666,14 @@ func New(r *router.Router, factory BackendFactory) *Service {
 	if factory == nil {
 		factory = DefaultBackendFactory
 	}
-	return &Service{
+	s := &Service{
 		router:  r,
 		factory: factory,
 		stderr:  io.Discard,
 		meta:    make(map[core.ServerID]*sessionMeta),
 	}
+	r.SetReverseRequestHandler(s.handleReverseRequest)
+	return s
 }
 
 // Router returns the underlying Router for event subscription or inspection.
@@ -580,20 +699,50 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 		if runtime.GOOS == "linux" && (cfg.Mode == "attach" || cfg.Mode == "core") && cfg.ProcessID > 0 {
 			sysroot = fmt.Sprintf("/proc/%d/root", cfg.ProcessID)
 		}
-		return &adapter.GDBBackend{GDBPath: gdbPath, Sysroot: sysroot, Cwd: cfg.Cwd}, nil
+		target := cfg.RemoteTarget
+		if target == "" && cfg.Mode == "attach" && cfg.ProcessID <= 0 && cfg.Port != "" {
+			host := cfg.Host
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			target = net.JoinHostPort(host, cfg.Port)
+		}
+		return &adapter.GDBBackend{
+			GDBPath: gdbPath,
+			Sysroot: sysroot,
+			Cwd:     cfg.Cwd,
+			Env:     cfg.Env,
+			Target:  target,
+		}, nil
 	case "delve", "dlv":
-		return &adapter.DelveBackend{DelvePath: cfg.DelvePath, Port: cfg.Port, Cwd: cfg.Cwd}, nil
+		remoteAddr := cfg.RemoteTarget
+		if remoteAddr == "" && cfg.Mode == "attach" && cfg.ProcessID <= 0 && cfg.Port != "" {
+			host := cfg.Host
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			remoteAddr = net.JoinHostPort(host, cfg.Port)
+		}
+		return &adapter.DelveBackend{
+			DelvePath:  cfg.DelvePath,
+			Port:       cfg.Port,
+			Cwd:        cfg.Cwd,
+			Env:        cfg.Env,
+			RemoteAddr: remoteAddr,
+		}, nil
 	case "bash", "sh":
 		return &adapter.BashBackend{
 			BinaryPath:  cfg.BashBinaryPath,
 			AdapterPath: cfg.BashAdapterPath,
 			NodePath:    cfg.NodePath,
 			Cwd:         cfg.Cwd,
+			Env:         cfg.Env,
 		}, nil
 	case "dotnet", "netcoredbg", "coreclr", "csharp", "cs":
 		return &adapter.NetCoreDbgBackend{
 			NetCoreDbgPath: cfg.NetCoreDbgPath,
 			Cwd:            cfg.Cwd,
+			Env:            cfg.Env,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, delve, bash, or dotnet)", cfg.Debugger)
@@ -646,6 +795,7 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 		Debugger:        p.Debugger,
 		Mode:            p.Mode,
 		Cwd:             p.Cwd,
+		Env:             p.Env,
 		GDBPath:         p.GDBPath,
 		DelvePath:       p.DelvePath,
 		Port:            p.Port,
@@ -666,20 +816,24 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 	return s.startSession(ctx, b, bCfg, p.Mode, p.Path, "launch", args, p.Breakpoints, p.StopOnEntry, p.FullContext)
 }
 
-// Attach starts a new session attached to an existing process ID.
+// Attach starts a new session attached to an existing process ID or remote debug target.
 func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if p.ProcessID <= 0 {
-		return nil, fmt.Errorf("processId must be > 0")
+	portStr := strings.TrimSpace(p.Port)
+	hasRemote := portStr != "" || strings.TrimSpace(p.Target) != ""
+	if p.ProcessID <= 0 && !hasRemote {
+		return nil, fmt.Errorf("processId > 0 or remote host/port/target is required for attach")
 	}
 	bCfg := BackendConfig{
 		Debugger:       p.Debugger,
 		Mode:           "attach",
 		ProcessID:      p.ProcessID.Int(),
+		Host:           strings.TrimSpace(p.Host),
+		RemoteTarget:   strings.TrimSpace(p.Target),
 		GDBPath:        p.GDBPath,
 		DelvePath:      p.DelvePath,
-		Port:           p.Port,
+		Port:           portStr,
 		NetCoreDbgPath: p.NetCoreDbgPath,
 	}
 	b, err := s.factory(bCfg)
@@ -750,7 +904,7 @@ func (s *Service) startSession(
 		launchCmd:           launchCmd,
 		launchArgs:          launchArgs,
 		explicitStopOnEntry: explicitStopOnEntry,
-		lineBPs:             make(map[string][]int),
+		lineBPs:             make(map[string][]BreakpointSpec),
 	}
 	s.mu.Unlock()
 
@@ -779,11 +933,14 @@ func (s *Service) handshakeSession(
 	}
 
 	initResp, err := s.router.Call(ctx, sid, string(dap.CommandInitializeRequest), dap.InitializeRequestArguments{
-		AdapterID:                b.AdapterID(),
-		LinesStartAt1:            ptr(true),
-		ColumnsStartAt1:          ptr(true),
-		PathFormat:               "path",
-		SupportsInvalidatedEvent: ptr(true),
+		AdapterID:                     b.AdapterID(),
+		LinesStartAt1:                 ptr(true),
+		ColumnsStartAt1:               ptr(true),
+		PathFormat:                    "path",
+		SupportsInvalidatedEvent:      ptr(true),
+		SupportsMemoryReferences:      ptr(true),
+		SupportsStartDebuggingRequest: ptr(true),
+		SupportsRunInTerminalRequest:  ptr(false),
 	})
 	if err != nil {
 		return nil, err
@@ -873,14 +1030,10 @@ func (s *Service) Restart(ctx context.Context, p RestartParams) (*StopResult, er
 	launchArgs := m.launchArgs
 	explicitStop := m.explicitStopOnEntry
 	var savedBPs []BreakpointSpec
-	for file, lines := range m.lineBPs {
-		for _, ln := range lines {
-			savedBPs = append(savedBPs, BreakpointSpec{File: file, Line: FlexInt(ln)})
-		}
+	for _, specs := range m.lineBPs {
+		savedBPs = append(savedBPs, specs...)
 	}
-	for _, fn := range m.funcBPs {
-		savedBPs = append(savedBPs, BreakpointSpec{Function: fn})
-	}
+	savedBPs = append(savedBPs, m.funcBPs...)
 	s.mu.Unlock()
 
 	if mode == "attach" || mode == "core" {
@@ -896,6 +1049,116 @@ func (s *Service) Restart(ctx context.Context, p RestartParams) (*StopResult, er
 		return nil, err
 	}
 	return s.handshakeSession(ctx, sid, epoch, b, mode, launchCmd, launchArgs, savedBPs, explicitStop, p.FullContext)
+}
+
+func (s *Service) handleReverseRequest(ctx context.Context, req router.ReverseRequest) (any, error) {
+	if req.Command != dap.CommandStartDebuggingRequest {
+		return nil, fmt.Errorf("reverse request %q is not supported", req.Command)
+	}
+	var args dap.StartDebuggingRequestArguments
+	if err := json.Unmarshal(req.Arguments, &args); err != nil {
+		return nil, fmt.Errorf("decode startDebugging arguments: %w", err)
+	}
+	launchCmd := string(args.Request)
+	if launchCmd != "launch" && launchCmd != "attach" {
+		return nil, fmt.Errorf("unsupported startDebugging request %q", launchCmd)
+	}
+	return nil, s.spawnChildSession(ctx, req.ServerID, launchCmd, args.Configuration)
+}
+
+func (s *Service) spawnChildSession(ctx context.Context, parentID core.ServerID, launchCmd string, cfg map[string]any) error {
+	s.mu.Lock()
+	pm := s.meta[parentID]
+	if pm == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: parent session %d", core.ErrUnknownServer, parentID)
+	}
+	childCfg := pm.backendCfg
+	childCfg.Mode = launchCmd
+	var inheritedBPs []BreakpointSpec
+	for _, specs := range pm.lineBPs {
+		inheritedBPs = append(inheritedBPs, specs...)
+	}
+	inheritedBPs = append(inheritedBPs, pm.funcBPs...)
+	s.mu.Unlock()
+
+	childBackend, err := s.factory(childCfg)
+	if err != nil {
+		return err
+	}
+	childSID, _, err := s.router.Spawn(ctx, childBackend, s.stderr)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = s.router.Stop(context.Background(), childSID, false)
+			s.mu.Lock()
+			delete(s.meta, childSID)
+			s.mu.Unlock()
+		}
+	}()
+
+	if err := s.router.SetParent(childSID, parentID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.meta[childSID] = &sessionMeta{
+		mode:       launchCmd,
+		backendCfg: childCfg,
+		launchCmd:  launchCmd,
+		launchArgs: cfg,
+		lineBPs:    make(map[string][]BreakpointSpec),
+	}
+	s.mu.Unlock()
+
+	initCursor, err := s.router.EventCursor(childSID)
+	if err != nil {
+		return err
+	}
+	initResp, err := s.router.Call(ctx, childSID, string(dap.CommandInitializeRequest), dap.InitializeRequestArguments{
+		AdapterID:                     childBackend.AdapterID(),
+		LinesStartAt1:                 ptr(true),
+		ColumnsStartAt1:               ptr(true),
+		PathFormat:                    "path",
+		SupportsInvalidatedEvent:      ptr(true),
+		SupportsMemoryReferences:      ptr(true),
+		SupportsStartDebuggingRequest: ptr(true),
+		SupportsRunInTerminalRequest:  ptr(false),
+	})
+	if err != nil {
+		return err
+	}
+	caps, err := dapwire.DecodeBody[dap.Capabilities](initResp.Envelope)
+	if err != nil {
+		return err
+	}
+	_ = s.router.SetCapabilities(childSID, caps)
+
+	launchDone, err := s.beginLaunchAndAwaitInit(ctx, childSID, initCursor, launchCmd, cfg, childBackend.LaunchAfterConfiguration())
+	if err != nil {
+		return err
+	}
+	if err := s.applyInitialBreakpoints(ctx, childSID, inheritedBPs); err != nil {
+		return err
+	}
+	if caps.SupportsConfigurationDoneRequest == nil || *caps.SupportsConfigurationDoneRequest {
+		if _, err := s.router.Call(ctx, childSID, string(dap.CommandConfigurationDoneRequest), dap.ConfigurationDoneArguments{}); err != nil {
+			return fmt.Errorf("child configurationDone: %w", err)
+		}
+	}
+	if childBackend.LaunchAfterConfiguration() {
+		if _, err := s.router.Call(ctx, childSID, launchCmd, cfg); err != nil {
+			return fmt.Errorf("child %s: %w", launchCmd, err)
+		}
+	} else if lerr := <-launchDone; lerr != nil {
+		return fmt.Errorf("child %s: %w", launchCmd, lerr)
+	}
+	_ = s.router.MarkLive(childSID)
+	s.router.EmitChildStarted(parentID, childSID, launchCmd)
+	cleanup = false
+	return nil
 }
 
 func (s *Service) beginLaunchAndAwaitInit(
@@ -947,28 +1210,28 @@ func (s *Service) beginLaunchAndAwaitInit(
 }
 
 func (s *Service) applyInitialBreakpoints(ctx context.Context, sid core.ServerID, bps []BreakpointSpec) error {
-	byFile := make(map[string][]int)
-	var funcs []string
+	byFile := make(map[string][]BreakpointSpec)
+	var funcs []BreakpointSpec
 	for _, bp := range bps {
 		if bp.Function != "" {
-			funcs = append(funcs, bp.Function)
+			funcs = append(funcs, bp)
 		} else if bp.File != "" && bp.Line.Int() > 0 {
-			byFile[bp.File] = append(byFile[bp.File], bp.Line.Int())
+			byFile[bp.File] = append(byFile[bp.File], bp)
 		}
 	}
-	for file, lines := range byFile {
+	for file, specs := range byFile {
 		if _, err := s.SetBreakpoints(ctx, BreakpointParams{
-			SessionID: FlexInt(sid),
-			File:      file,
-			Lines:     lines,
+			SessionID:   FlexInt(sid),
+			File:        file,
+			Breakpoints: specs,
 		}); err != nil {
 			return err
 		}
 	}
 	if len(funcs) > 0 {
 		if _, err := s.SetBreakpoints(ctx, BreakpointParams{
-			SessionID: FlexInt(sid),
-			Functions: funcs,
+			SessionID:   FlexInt(sid),
+			Breakpoints: funcs,
 		}); err != nil {
 			return err
 		}
@@ -1019,10 +1282,11 @@ func (s *Service) fetchVariables(ctx context.Context, sid core.ServerID, varsRef
 	vars := make([]VariableView, 0, len(vBody.Variables))
 	for _, v := range vBody.Variables {
 		vv := VariableView{
-			Name:  v.Name,
-			Value: v.Value,
-			Type:  v.Type,
-			Hint:  formatVarHint(v.PresentationHint),
+			Name:            v.Name,
+			Value:           v.Value,
+			Type:            v.Type,
+			Hint:            formatVarHint(v.PresentationHint),
+			MemoryReference: v.MemoryReference,
 		}
 		if v.VariablesReference > 0 {
 			if childVID, cerr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(v.VariablesReference)); cerr == nil {
@@ -1257,11 +1521,12 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 			return nil, err
 		}
 		fv := FrameView{
-			ID:     fvid,
-			Name:   f.Name,
-			Line:   f.Line,
-			Column: f.Column,
-			Subtle: f.PresentationHint == "subtle",
+			ID:                          fvid,
+			Name:                        f.Name,
+			Line:                        f.Line,
+			Column:                      f.Column,
+			Subtle:                      f.PresentationHint == "subtle",
+			InstructionPointerReference: f.InstructionPointerReference,
 		}
 		if f.Source != nil {
 			if f.Source.Path != "" {
@@ -1402,10 +1667,11 @@ func (s *Service) Variables(ctx context.Context, p VariablesParams) (*VariablesR
 	vars := make([]VariableView, 0, len(body.Variables))
 	for _, v := range body.Variables {
 		vv := VariableView{
-			Name:  v.Name,
-			Value: v.Value,
-			Type:  v.Type,
-			Hint:  formatVarHint(v.PresentationHint),
+			Name:            v.Name,
+			Value:           v.Value,
+			Type:            v.Type,
+			Hint:            formatVarHint(v.PresentationHint),
+			MemoryReference: v.MemoryReference,
 		}
 		if v.VariablesReference > 0 {
 			if childVID, cerr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(v.VariablesReference)); cerr == nil {
@@ -1550,9 +1816,10 @@ func (s *Service) Evaluate(ctx context.Context, p EvaluateParams) (*EvaluateResu
 		return nil, err
 	}
 	out := &EvaluateResult{
-		SessionID: sid,
-		Result:    body.Result,
-		Type:      body.Type,
+		SessionID:       sid,
+		Result:          body.Result,
+		Type:            body.Type,
+		MemoryReference: body.MemoryReference,
 	}
 	if body.VariablesReference > 0 {
 		if vid, verr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(body.VariablesReference)); verr == nil {
@@ -1562,7 +1829,85 @@ func (s *Service) Evaluate(ctx context.Context, p EvaluateParams) (*EvaluateResu
 	return out, nil
 }
 
-// SetBreakpoints sets line breakpoints for a file and/or function breakpoints.
+func validateBreakpointCaps(sid core.ServerID, caps dap.Capabilities, specs []BreakpointSpec) error {
+	for _, sp := range specs {
+		if sp.Condition != "" && !boolCap(caps.SupportsConditionalBreakpoints) {
+			return fmt.Errorf("session %d adapter does not advertise supportsConditionalBreakpoints", sid)
+		}
+		if sp.HitCondition != "" && !boolCap(caps.SupportsHitConditionalBreakpoints) {
+			return fmt.Errorf("session %d adapter does not advertise supportsHitConditionalBreakpoints", sid)
+		}
+		if sp.LogMessage != "" && !boolCap(caps.SupportsLogPoints) {
+			return fmt.Errorf("session %d adapter does not advertise supportsLogPoints", sid)
+		}
+	}
+	return nil
+}
+
+func collectBreakpointSpecs(p BreakpointParams) (map[string][]BreakpointSpec, []BreakpointSpec, bool) {
+	byFile := make(map[string][]BreakpointSpec)
+	if p.File != "" {
+		specs := make([]BreakpointSpec, 0, len(p.Lines))
+		for _, ln := range p.Lines {
+			specs = append(specs, BreakpointSpec{
+				File:         p.File,
+				Line:         FlexInt(ln),
+				Condition:    p.Condition,
+				HitCondition: p.HitCondition,
+				LogMessage:   p.LogMessage,
+			})
+		}
+		byFile[p.File] = specs
+	}
+	var funcs []BreakpointSpec
+	hasFuncs := p.Functions != nil
+	if hasFuncs {
+		funcs = make([]BreakpointSpec, 0, len(p.Functions))
+		for _, fn := range p.Functions {
+			funcs = append(funcs, BreakpointSpec{
+				Function:     fn,
+				Condition:    p.Condition,
+				HitCondition: p.HitCondition,
+			})
+		}
+	}
+	for _, sp := range p.Breakpoints {
+		if sp.Function != "" {
+			hasFuncs = true
+			funcs = append(funcs, sp)
+			continue
+		}
+		file := sp.File
+		if file == "" {
+			file = p.File
+		}
+		if file != "" && sp.Line.Int() > 0 {
+			sp.File = file
+			byFile[file] = append(byFile[file], sp)
+		}
+	}
+	return byFile, funcs, hasFuncs
+}
+
+func (s *Service) virtualizeBreakpointViews(sid core.ServerID, bps []dap.Breakpoint) []BreakpointView {
+	out := make([]BreakpointView, 0, len(bps))
+	for _, bp := range bps {
+		bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
+		if bp.Line != nil {
+			bv.Line = *bp.Line
+		}
+		if bp.ID != nil {
+			if vid, verr := s.router.Virtualize(sid, core.KindBreakpoint, core.DAPID(*bp.ID)); verr == nil {
+				bv.ID = vid
+			}
+		}
+		out = append(out, bv)
+	}
+	return out
+}
+
+// SetBreakpoints sets line breakpoints (including conditional, hit-count, and
+// logpoint specs) and/or function breakpoints.
 func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*BreakpointsResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
@@ -1570,17 +1915,35 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 	if err != nil {
 		return nil, err
 	}
-	out := &BreakpointsResult{SessionID: sid}
+	caps, err := s.router.Capabilities(sid)
+	if err != nil {
+		return nil, err
+	}
+	byFile, funcs, hasFuncs := collectBreakpointSpecs(p)
+	for _, specs := range byFile {
+		if err := validateBreakpointCaps(sid, caps, specs); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateBreakpointCaps(sid, caps, funcs); err != nil {
+		return nil, err
+	}
 
-	if p.File != "" {
-		bps := make([]dap.SourceBreakpoint, 0, len(p.Lines))
-		for _, ln := range p.Lines {
-			bps = append(bps, dap.SourceBreakpoint{Line: int64(ln)})
+	out := &BreakpointsResult{SessionID: sid}
+	for file, specs := range byFile {
+		bps := make([]dap.SourceBreakpoint, 0, len(specs))
+		for _, sp := range specs {
+			bps = append(bps, dap.SourceBreakpoint{
+				Line:         sp.Line.Int64(),
+				Condition:    sp.Condition,
+				HitCondition: sp.HitCondition,
+				LogMessage:   sp.LogMessage,
+			})
 		}
 		resp, err := s.router.Call(ctx, sid, string(dap.CommandSetBreakpointsRequest), dap.SetBreakpointsArguments{
 			Source: dap.Source{
-				Name: filepath.Base(p.File),
-				Path: p.File,
+				Name: filepath.Base(file),
+				Path: file,
 			},
 			Breakpoints: bps,
 		})
@@ -1593,27 +1956,20 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 		}
 		s.mu.Lock()
 		if m := s.meta[sid]; m != nil {
-			m.lineBPs[p.File] = append([]int(nil), p.Lines...)
+			m.lineBPs[file] = append([]BreakpointSpec(nil), specs...)
 		}
 		s.mu.Unlock()
-		for _, bp := range body.Breakpoints {
-			bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
-			if bp.Line != nil {
-				bv.Line = *bp.Line
-			}
-			if bp.ID != nil {
-				if vid, verr := s.router.Virtualize(sid, core.KindBreakpoint, core.DAPID(*bp.ID)); verr == nil {
-					bv.ID = vid
-				}
-			}
-			out.Breakpoints = append(out.Breakpoints, bv)
-		}
+		out.Breakpoints = append(out.Breakpoints, s.virtualizeBreakpointViews(sid, body.Breakpoints)...)
 	}
 
-	if p.Functions != nil {
-		fbps := make([]dap.FunctionBreakpoint, 0, len(p.Functions))
-		for _, fn := range p.Functions {
-			fbps = append(fbps, dap.FunctionBreakpoint{Name: fn})
+	if hasFuncs {
+		fbps := make([]dap.FunctionBreakpoint, 0, len(funcs))
+		for _, sp := range funcs {
+			fbps = append(fbps, dap.FunctionBreakpoint{
+				Name:         sp.Function,
+				Condition:    sp.Condition,
+				HitCondition: sp.HitCondition,
+			})
 		}
 		resp, err := s.router.Call(ctx, sid, string(dap.CommandSetFunctionBreakpointsRequest), dap.SetFunctionBreakpointsArguments{
 			Breakpoints: fbps,
@@ -1627,21 +1983,10 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 		}
 		s.mu.Lock()
 		if m := s.meta[sid]; m != nil {
-			m.funcBPs = append([]string(nil), p.Functions...)
+			m.funcBPs = append([]BreakpointSpec(nil), funcs...)
 		}
 		s.mu.Unlock()
-		for _, bp := range body.Breakpoints {
-			bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
-			if bp.Line != nil {
-				bv.Line = *bp.Line
-			}
-			if bp.ID != nil {
-				if vid, verr := s.router.Virtualize(sid, core.KindBreakpoint, core.DAPID(*bp.ID)); verr == nil {
-					bv.ID = vid
-				}
-			}
-			out.Breakpoints = append(out.Breakpoints, bv)
-		}
+		out.Breakpoints = append(out.Breakpoints, s.virtualizeBreakpointViews(sid, body.Breakpoints)...)
 	}
 
 	return out, nil
@@ -1719,11 +2064,13 @@ func (s *Service) Info(ctx context.Context, p InfoParams) (string, error) {
 		var b strings.Builder
 		fmt.Fprintf(&b, "Session %d tracked breakpoints:", sid)
 		if m != nil {
-			for file, lines := range m.lineBPs {
-				fmt.Fprintf(&b, "\n  %s: %v", file, lines)
+			for file, specs := range m.lineBPs {
+				for _, sp := range specs {
+					fmt.Fprintf(&b, "\n  %s:%d%s", file, sp.Line, formatBreakpointExtras(sp))
+				}
 			}
-			for _, fn := range m.funcBPs {
-				fmt.Fprintf(&b, "\n  func %s", fn)
+			for _, sp := range m.funcBPs {
+				fmt.Fprintf(&b, "\n  func %s%s", sp.Function, formatBreakpointExtras(sp))
 			}
 		}
 		s.mu.Unlock()
@@ -1787,11 +2134,17 @@ func formatCapabilities(sid core.ServerID, caps dap.Capabilities) string {
 	fmt.Fprintf(&b, "\n  supportsConfigurationDoneRequest: %t", boolCap(caps.SupportsConfigurationDoneRequest))
 	fmt.Fprintf(&b, "\n  supportsCancelRequest: %t", boolCap(caps.SupportsCancelRequest))
 	fmt.Fprintf(&b, "\n  supportsSetVariable: %t", boolCap(caps.SupportsSetVariable))
+	fmt.Fprintf(&b, "\n  supportsConditionalBreakpoints: %t", boolCap(caps.SupportsConditionalBreakpoints))
+	fmt.Fprintf(&b, "\n  supportsHitConditionalBreakpoints: %t", boolCap(caps.SupportsHitConditionalBreakpoints))
+	fmt.Fprintf(&b, "\n  supportsLogPoints: %t", boolCap(caps.SupportsLogPoints))
+	fmt.Fprintf(&b, "\n  supportsDataBreakpoints: %t", boolCap(caps.SupportsDataBreakpoints))
+	fmt.Fprintf(&b, "\n  supportsDataBreakpointBytes: %t", boolCap(caps.SupportsDataBreakpointBytes))
 	fmt.Fprintf(&b, "\n  supportsLoadedSourcesRequest: %t", boolCap(caps.SupportsLoadedSourcesRequest))
 	fmt.Fprintf(&b, "\n  supportsModulesRequest: %t", boolCap(caps.SupportsModulesRequest))
 	fmt.Fprintf(&b, "\n  supportsExceptionInfoRequest: %t", boolCap(caps.SupportsExceptionInfoRequest))
 	fmt.Fprintf(&b, "\n  supportsExceptionFilterOptions: %t", boolCap(caps.SupportsExceptionFilterOptions))
 	fmt.Fprintf(&b, "\n  supportsDisassembleRequest: %t", boolCap(caps.SupportsDisassembleRequest))
+	fmt.Fprintf(&b, "\n  supportsReadMemoryRequest: %t", boolCap(caps.SupportsReadMemoryRequest))
 	if len(caps.ExceptionBreakpointFilters) > 0 {
 		filters := make([]string, 0, len(caps.ExceptionBreakpointFilters))
 		for _, f := range caps.ExceptionBreakpointFilters {
@@ -1954,6 +2307,273 @@ func (s *Service) Disassemble(ctx context.Context, p DisassembleParams) (*Disass
 		out.Instructions = append(out.Instructions, iv)
 	}
 	return out, nil
+}
+
+func formatBreakpointExtras(sp BreakpointSpec) string {
+	var parts []string
+	if sp.Condition != "" {
+		parts = append(parts, "when "+sp.Condition)
+	}
+	if sp.HitCondition != "" {
+		parts = append(parts, "hit "+sp.HitCondition)
+	}
+	if sp.LogMessage != "" {
+		parts = append(parts, "log "+sp.LogMessage)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+// DataBreakpointInfo queries whether a variable, expression, or address can be
+// watched with a data breakpoint (capability-gated).
+func (s *Service) DataBreakpointInfo(ctx context.Context, p DataBreakpointInfoParams) (*DataBreakpointInfoResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if p.Name == "" {
+		return nil, fmt.Errorf("name is required for dataBreakpointInfo")
+	}
+	caps, err := s.router.Capabilities(sid)
+	if err != nil {
+		return nil, err
+	}
+	if !boolCap(caps.SupportsDataBreakpoints) {
+		return nil, fmt.Errorf("session %d adapter does not support dataBreakpoints", sid)
+	}
+	if (p.AsAddress || p.Bytes > 0) && !boolCap(caps.SupportsDataBreakpointBytes) {
+		return nil, fmt.Errorf("session %d adapter does not support supportsDataBreakpointBytes", sid)
+	}
+	args := dap.DataBreakpointInfoArguments{Name: p.Name}
+	if p.AsAddress {
+		args.AsAddress = ptr(true)
+	}
+	if p.Bytes > 0 {
+		args.Bytes = ptr(p.Bytes.Int64())
+	}
+	if p.VariablesReference != nil {
+		b, err := s.router.Resolve(core.VirtualID(p.VariablesReference.Int64()), core.KindVariable)
+		if err != nil {
+			return nil, err
+		}
+		if b.Server != sid {
+			return nil, fmt.Errorf("variable handle %d belongs to session %d, not %d", p.VariablesReference.Int64(), b.Server, sid)
+		}
+		ref := int32(b.DAP)
+		args.VariablesReference = &ref
+	}
+	if p.FrameID != nil {
+		b, err := s.router.Resolve(core.VirtualID(p.FrameID.Int64()), core.KindFrame)
+		if err != nil {
+			return nil, err
+		}
+		if b.Server != sid {
+			return nil, fmt.Errorf("frame handle %d belongs to session %d, not %d", p.FrameID.Int64(), b.Server, sid)
+		}
+		fid := int32(b.DAP)
+		args.FrameId = &fid
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandDataBreakpointInfoRequest), args)
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.DataBreakpointInfoResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	dataID := ""
+	switch v := body.DataId.(type) {
+	case string:
+		dataID = v
+	case nil:
+	default:
+		dataID = fmt.Sprint(v)
+	}
+	accessTypes := make([]string, 0, len(body.AccessTypes))
+	for _, at := range body.AccessTypes {
+		accessTypes = append(accessTypes, string(at))
+	}
+	return &DataBreakpointInfoResult{
+		SessionID:   sid,
+		DataID:      dataID,
+		Available:   dataID != "",
+		Description: body.Description,
+		AccessTypes: accessTypes,
+		CanPersist:  boolCap(body.CanPersist),
+	}, nil
+}
+
+// SetDataBreakpoints replaces all data breakpoints on a session (capability-gated).
+func (s *Service) SetDataBreakpoints(ctx context.Context, p SetDataBreakpointsParams) (*BreakpointsResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	caps, err := s.router.Capabilities(sid)
+	if err != nil {
+		return nil, err
+	}
+	if !boolCap(caps.SupportsDataBreakpoints) {
+		return nil, fmt.Errorf("session %d adapter does not support dataBreakpoints", sid)
+	}
+	dbps := make([]dap.DataBreakpoint, 0, len(p.Breakpoints))
+	for _, sp := range p.Breakpoints {
+		if sp.DataID == "" {
+			return nil, fmt.Errorf("dataId is required for each data breakpoint")
+		}
+		dbp := dap.DataBreakpoint{
+			DataId:       sp.DataID,
+			Condition:    sp.Condition,
+			HitCondition: sp.HitCondition,
+		}
+		if sp.AccessType != "" {
+			switch dap.DataBreakpointAccessType(sp.AccessType) {
+			case dap.DataBreakpointAccessTypeRead, dap.DataBreakpointAccessTypeWrite, dap.DataBreakpointAccessTypeReadWrite:
+				at := dap.DataBreakpointAccessType(sp.AccessType)
+				dbp.AccessType = &at
+			default:
+				return nil, fmt.Errorf("invalid data breakpoint accessType %q (expected read, write, or readWrite)", sp.AccessType)
+			}
+		}
+		dbps = append(dbps, dbp)
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandSetDataBreakpointsRequest), dap.SetDataBreakpointsArguments{
+		Breakpoints: dbps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.SetDataBreakpointsResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	return &BreakpointsResult{
+		SessionID:   sid,
+		Breakpoints: s.virtualizeBreakpointViews(sid, body.Breakpoints),
+	}, nil
+}
+
+const (
+	defaultReadMemoryBytes = 64
+	maxReadMemoryBytes     = 65536
+)
+
+// ReadMemory reads raw bytes from the debuggee's memory and renders a hex+ASCII
+// dump (capability-gated).
+func (s *Service) ReadMemory(ctx context.Context, p ReadMemoryParams) (*ReadMemoryResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if p.MemoryReference == "" {
+		return nil, fmt.Errorf("memoryReference is required")
+	}
+	caps, err := s.router.Capabilities(sid)
+	if err != nil {
+		return nil, err
+	}
+	if !boolCap(caps.SupportsReadMemoryRequest) {
+		return nil, fmt.Errorf("session %d adapter does not support readMemory", sid)
+	}
+	count := p.Count.Int64()
+	if count <= 0 {
+		count = defaultReadMemoryBytes
+	}
+	if count > maxReadMemoryBytes {
+		return nil, fmt.Errorf("readMemory count %d exceeds maximum %d", count, maxReadMemoryBytes)
+	}
+	args := dap.ReadMemoryArguments{
+		MemoryReference: p.MemoryReference,
+		Count:           count,
+	}
+	if p.Offset != 0 {
+		args.Offset = ptr(p.Offset.Int64())
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandReadMemoryRequest), args)
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.ReadMemoryResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	if body.Data != "" {
+		data, err = base64.StdEncoding.DecodeString(body.Data)
+		if err != nil {
+			return nil, fmt.Errorf("decode readMemory base64: %w", err)
+		}
+	}
+	var unreadable int64
+	if body.UnreadableBytes != nil {
+		unreadable = *body.UnreadableBytes
+	}
+	return &ReadMemoryResult{
+		SessionID:       sid,
+		Address:         body.Address,
+		DataBase64:      body.Data,
+		HexDump:         formatHexDump(body.Address, data),
+		ByteCount:       len(data),
+		UnreadableBytes: unreadable,
+	}, nil
+}
+
+func formatHexDump(baseAddr string, data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	addr, hasAddr := parseAddress(baseAddr)
+	var b strings.Builder
+	for off := 0; off < len(data); off += 16 {
+		if off > 0 {
+			b.WriteByte('\n')
+		}
+		if hasAddr {
+			fmt.Fprintf(&b, "0x%016x: ", addr+uint64(off))
+		} else {
+			fmt.Fprintf(&b, "+%04x: ", off)
+		}
+		var ascii strings.Builder
+		for i := 0; i < 16; i++ {
+			if i == 8 {
+				b.WriteByte(' ')
+			}
+			if off+i < len(data) {
+				v := data[off+i]
+				fmt.Fprintf(&b, "%02x ", v)
+				if v <= 127 && unicode.IsPrint(rune(v)) {
+					ascii.WriteByte(v)
+				} else {
+					ascii.WriteByte('.')
+				}
+			} else {
+				b.WriteString("   ")
+			}
+		}
+		fmt.Fprintf(&b, " |%s|", ascii.String())
+	}
+	return b.String()
+}
+
+func parseAddress(raw string) (uint64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		v, err := strconv.ParseUint(s[2:], 16, 64)
+		return v, err == nil
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	return v, err == nil
 }
 
 // Stop terminates or detaches a session.

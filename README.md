@@ -61,7 +61,7 @@ internal/shell/
   adapter/          GDB (14+/16+/18+), Delve, Bash, .NET (netcoredbg), and Pipe backends
   router/           Atomic pending[seq] custody router & multi-server supervisor
   workflow/         Shared macro-operations, VirtualID mapping, source snippets, restart, FlexInt
-  mcp/              Thin MCP server (18 tools, 2 prompts) with session ownership & SerializedConn
+  mcp/              Thin MCP server (21 tools, 2 prompts) with session ownership & SerializedConn
   daemon/           Unix-socket JSON-RPC 2.0 server, client, and auto-spawn helper (unix)
 cmd/mcp-dap-router/ Single binary: MCP stdio (default) or --daemon mode (unix)
 cmd/dapctl/         Thin CLI frontend driving the shared daemon socket (unix)
@@ -80,12 +80,14 @@ bin/                Vendored TLC and Apalache (git-ignored; see CONTRIBUTING.md)
 
 ### MCP stdio server (`mcp-dap-router`)
 
-Exposes 18 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
+Exposes 21 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
 `debug_context`, `debug_variables`, `debug_step`, `debug_continue`,
 `debug_pause`, `debug_evaluate`, `debug_breakpoint`, `debug_set_variable`,
 `debug_info`, `debug_exception_breakpoints`, `debug_exception_info`,
-`debug_disassemble`, `debug_restart`, `debug_stop`) and 2 prompts
+`debug_disassemble`, `debug_data_breakpoint_info`, `debug_data_breakpoints`,
+`debug_read_memory`, `debug_restart`, `debug_stop`) and 2 prompts
 (`debug-session`, `debug-polyglot`), enforcing per-`ServerSession` ownership
+(including child sessions spawned via `startDebugging` reverse requests)
 and forwarding adapter events as sanitized `notifications/dap/event` frames
 through a write-serialized `mcp.Connection` wrapper.
 
@@ -109,7 +111,13 @@ dapctl shutdown
 
 Full subcommand set: `launch`, `attach`, `core`, `sessions`, `context`, `vars`,
 `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`,
-`exception-info`, `disassemble`, `restart`, `stop`, `shutdown`, `daemon`.
+`exception-info`, `disassemble`, `data-bp-info`, `data-bp`, `read-memory`,
+`restart`, `stop`, `shutdown`, `daemon`.
+
+`launch` accepts repeatable `--env KEY=VALUE` overrides (preserving inherited
+process environment on GDB), `attach` accepts local `--pid` or remote
+`--host`/`--port`/`--target`, and `bp` supports `--condition`,
+`--hit-condition`, and `--log-message` (capability-gated).
 
 Client-side path flags resolve against the caller's cwd (or `--cwd` on
 `launch`), RPC calls default to `--timeout 60s`, and Unix (`linux`/`darwin`)

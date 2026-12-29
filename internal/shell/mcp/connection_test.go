@@ -127,16 +127,21 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 	for _, tool := range tools.Tools {
 		found[tool.Name] = true
 	}
-	for _, want := range []string{
+	wantTools := []string{
 		"debug_launch", "debug_attach", "debug_core", "debug_sessions",
 		"debug_context", "debug_variables", "debug_step", "debug_continue", "debug_pause",
 		"debug_evaluate", "debug_breakpoint", "debug_set_variable", "debug_info",
 		"debug_exception_breakpoints", "debug_exception_info", "debug_disassemble",
+		"debug_data_breakpoint_info", "debug_data_breakpoints", "debug_read_memory",
 		"debug_restart", "debug_stop",
-	} {
+	}
+	for _, want := range wantTools {
 		if !found[want] {
 			t.Errorf("missing expected tool %q", want)
 		}
+	}
+	if len(found) != len(wantTools) {
+		t.Errorf("expected %d tools, got %d: %v", len(wantTools), len(found), found)
 	}
 
 	prompts, err := cs.ListPrompts(ctx, nil)
@@ -433,5 +438,180 @@ func TestMCPMultiClientSessionIsolation(t *testing.T) {
 	stopA, err := csA.CallTool(ctx, &mcp.CallToolParams{Name: "debug_stop", Arguments: map[string]any{"sessionId": 1}})
 	if err != nil || stopA.IsError {
 		t.Fatalf("expected clientA debug_stop to succeed, got res=%+v err=%v", stopA, err)
+	}
+}
+
+func TestMCPStartDebuggingChildInheritsOwner(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	spawnCount := 0
+
+	r := router.New()
+	defer r.CloseAll(context.Background())
+	svc := workflow.New(r, func(workflow.BackendConfig) (adapter.Backend, error) {
+		mu.Lock()
+		spawnCount++
+		isParent := spawnCount == 1
+		mu.Unlock()
+
+		c1, c2 := net.Pipe()
+		sc := dapwire.NewConn(c2)
+		go func() {
+			defer sc.Close()
+			seq := int32(0)
+			next := func() int32 {
+				seq++
+				return seq
+			}
+			for {
+				env, _, err := sc.ReadEnvelope()
+				if err != nil {
+					return
+				}
+				switch env.Command {
+				case "initialize":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"supportsConfigurationDoneRequest": true,
+					})
+					_ = sc.WriteRaw(resp)
+					ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+					_ = sc.WriteRaw(ev)
+				case "launch", "attach":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+				case "configurationDone":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					if isParent {
+						req, _ := dapwire.BuildRequest(next(), "startDebugging", map[string]any{
+							"request":       "attach",
+							"configuration": map[string]any{"child": true},
+						})
+						_ = sc.WriteRaw(req)
+					}
+					ev, _ := dapwire.BuildEvent(next(), "stopped", map[string]any{"reason": "entry", "threadId": 1})
+					_ = sc.WriteRaw(ev)
+				case "threads":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"threads": []map[string]any{{"id": 1, "name": "main"}},
+					})
+					_ = sc.WriteRaw(resp)
+				case "stackTrace":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"stackFrames": []map[string]any{{"id": 0, "name": "main", "line": 1, "column": 1}},
+					})
+					_ = sc.WriteRaw(resp)
+				case "disconnect":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					return
+				default:
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+				}
+			}
+		}()
+		return &adapter.PipeBackend{RWC: c1, ID: "fake"}, nil
+	})
+	srv := New(svc)
+
+	subID, evCh := r.Subscribe()
+	defer r.Unsubscribe(subID)
+
+	stA, ctA := mcp.NewInMemoryTransports()
+	stB, ctB := mcp.NewInMemoryTransports()
+
+	ssA, err := srv.MCPServer().Connect(ctx, stA, nil)
+	if err != nil {
+		t.Fatalf("connect server A: %v", err)
+	}
+	defer ssA.Close()
+	ssB, err := srv.MCPServer().Connect(ctx, stB, nil)
+	if err != nil {
+		t.Fatalf("connect server B: %v", err)
+	}
+	defer ssB.Close()
+
+	clientA := mcp.NewClient(&mcp.Implementation{Name: "client-a", Version: "0.1.0"}, nil)
+	csA, err := clientA.Connect(ctx, ctA, nil)
+	if err != nil {
+		t.Fatalf("connect client A: %v", err)
+	}
+	defer csA.Close()
+	clientB := mcp.NewClient(&mcp.Implementation{Name: "client-b", Version: "0.1.0"}, nil)
+	csB, err := clientB.Connect(ctx, ctB, nil)
+	if err != nil {
+		t.Fatalf("connect client B: %v", err)
+	}
+	defer csB.Close()
+
+	launchRes, err := csA.CallTool(ctx, &mcp.CallToolParams{
+		Name: "debug_launch",
+		Arguments: map[string]any{
+			"debugger":    "gdb",
+			"mode":        "binary",
+			"path":        "/tmp/parent",
+			"stopOnEntry": true,
+		},
+	})
+	if err != nil || launchRes.IsError {
+		t.Fatalf("clientA debug_launch failed: res=%+v err=%v", launchRes, err)
+	}
+
+	// Wait for child_session_started event.
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Event == "child_session_started" {
+				goto childReady
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for child_session_started event")
+		}
+	}
+childReady:
+
+	sessA, err := csA.CallTool(ctx, &mcp.CallToolParams{Name: "debug_sessions", Arguments: map[string]any{}})
+	if err != nil || sessA.IsError {
+		t.Fatalf("clientA debug_sessions failed: res=%+v err=%v", sessA, err)
+	}
+	txtA, ok := sessA.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(txtA.Text, "session 1") || !strings.Contains(txtA.Text, "session 2") || !strings.Contains(txtA.Text, "parent=1") {
+		t.Fatalf("expected clientA to see parent and child with parent=1, got %#v", sessA.Content[0])
+	}
+
+	// Client B must not see session 2 or operate on it.
+	sessB, err := csB.CallTool(ctx, &mcp.CallToolParams{Name: "debug_sessions", Arguments: map[string]any{}})
+	if err != nil || sessB.IsError {
+		t.Fatalf("clientB debug_sessions failed: res=%+v err=%v", sessB, err)
+	}
+	txtB, ok := sessB.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(txtB.Text, "No active sessions") {
+		t.Fatalf("expected clientB to see no sessions, got %#v", sessB.Content[0])
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"debug_context", map[string]any{"sessionId": 2}},
+		{"debug_stop", map[string]any{"sessionId": 2}},
+	} {
+		res, err := csB.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+		if err != nil || !res.IsError {
+			t.Fatalf("expected clientB %s on child session 2 to return IsError, got res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	// Client A owns child session 2 and can inspect and stop it.
+	ctxA, err := csA.CallTool(ctx, &mcp.CallToolParams{Name: "debug_context", Arguments: map[string]any{"sessionId": 2}})
+	if err != nil || ctxA.IsError {
+		t.Fatalf("expected clientA debug_context on child session 2 to succeed, got res=%+v err=%v", ctxA, err)
+	}
+	stopChild, err := csA.CallTool(ctx, &mcp.CallToolParams{Name: "debug_stop", Arguments: map[string]any{"sessionId": 2}})
+	if err != nil || stopChild.IsError {
+		t.Fatalf("expected clientA debug_stop on child session 2 to succeed, got res=%+v err=%v", stopChild, err)
 	}
 }

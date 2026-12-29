@@ -102,9 +102,30 @@ prevented by `internal/shell/router`'s explicit `pending[seq]` custody map
 ## Per-session capability gating
 
 Because a single router multiplexes heterogeneous adapters simultaneously (for
-example, GDB native DAP alongside `.NET` `netcoredbg`), toggling tools globally
-in MCP would corrupt the surface for other live sessions. Instead, optional
-operations (`SetExceptionBreakpoints`, `ExceptionInfo`, `Disassemble`) stay
-registered and gate per call against the target session's advertised
-`dap.Capabilities`. Callers can inspect a session's flags via
-`Info(type="capabilities")` (exposed as `debug_info` and `dapctl info`).
+example, GDB native DAP alongside `.NET` `netcoredbg` and Delve), toggling tools
+globally in MCP would corrupt the surface for other live sessions. Instead,
+optional operations (`SetExceptionBreakpoints`, `ExceptionInfo`, `Disassemble`,
+conditional/hit-count/logpoint breakpoints, `DataBreakpointInfo`,
+`SetDataBreakpoints`, `ReadMemory`) stay registered and gate per call against
+the target session's advertised `dap.Capabilities`. Callers can inspect a
+session's flags via `Info(type="capabilities")` (exposed as `debug_info` and
+`dapctl info`).
+
+## Reverse requests and child sessions
+
+Adapters may initiate DAP reverse requests (for example, `startDebugging` or
+`runInTerminal`) while a session is active. `router.managedServer` dispatches
+each incoming `request` frame in a bounded goroutine so `pump()` never stalls
+and cannot deadlock waiting on responses produced by the child handshake.
+Unsupported reverse requests receive a clean `success: false` response.
+`startDebugging` spawns a linked child session with `ParentID` recorded on the
+router (and inherited by MCP `ServerSession` ownership checks), inherits the
+parent's tracked breakpoints, and emits a `child_session_started` event.
+
+## Environment and remote attach
+
+`LaunchParams.Env` applies per-session environment overrides across all
+backends; `GDBBackend` merges `os.Environ()` first because GNU GDB's native DAP
+`launch.py` calls `inf.clear_env()` whenever `env` is present. `AttachParams`
+accepts either a local `processId` or remote `host`/`port`/`target` parameters
+(dialling Delve's TCP DAP server directly when `RemoteAddr` is set).

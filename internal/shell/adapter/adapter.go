@@ -75,12 +75,41 @@ func (p *procRWC) Close() error {
 	return p.closeE
 }
 
+// mergeProcessEnv copies the current process environment and applies overrides.
+// Required for GDB native DAP, whose launch.py calls inf.clear_env() whenever
+// an env map is passed.
+func mergeProcessEnv(overrides map[string]string) map[string]string {
+	merged := make(map[string]string, len(overrides)+32)
+	for _, entry := range os.Environ() {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			merged[k] = v
+		}
+	}
+	for k, v := range overrides {
+		merged[k] = v
+	}
+	return merged
+}
+
+func cloneEnv(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	return out
+}
+
 // GDBBackend runs GDB 14+ in native DAP mode (`gdb -i dap`) over stdio.
 type GDBBackend struct {
 	GDBPath     string
 	ToolLogPath string
 	Sysroot     string
 	Cwd         string
+	Env         map[string]string
+	Target      string // optional remote target (e.g., "127.0.0.1:1234" or extended-remote)
 
 	majorVer int
 	mu       sync.Mutex
@@ -177,6 +206,9 @@ func (g *GDBBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, prog
 		"cwd":                             cwd,
 		"stopAtBeginningOfMainSubprogram": stopOnEntry,
 	}
+	if len(g.Env) > 0 {
+		args["env"] = mergeProcessEnv(g.Env)
+	}
 	if len(programArgs) > 0 {
 		args["args"] = programArgs
 	}
@@ -195,9 +227,14 @@ func (*GDBBackend) CoreArgs(programPath, coreFilePath string) (map[string]any, e
 	return args, nil
 }
 
-// AttachArgs constructs GDB DAP attach arguments for a live process ID.
-func (*GDBBackend) AttachArgs(processID int, programPath string, _ bool) (map[string]any, error) {
-	args := map[string]any{"pid": processID}
+// AttachArgs constructs GDB DAP attach arguments for a live process ID or remote target.
+func (g *GDBBackend) AttachArgs(processID int, programPath string, _ bool) (map[string]any, error) {
+	args := map[string]any{}
+	if g.Target != "" && processID <= 0 {
+		args["target"] = g.Target
+	} else {
+		args["pid"] = processID
+	}
 	if programPath != "" {
 		args["program"] = programPath
 	}
@@ -249,11 +286,14 @@ func prepareGDBLog(path string) error {
 	return nil
 }
 
-// DelveBackend runs `dlv dap` bound strictly to loopback TCP.
+// DelveBackend runs `dlv dap` bound strictly to loopback TCP, or connects
+// directly to a remote `dlv dap --headless` server when RemoteAddr is set.
 type DelveBackend struct {
-	DelvePath string
-	Port      string // optional numeric port; empty or "0" selects an ephemeral port
-	Cwd       string
+	DelvePath  string
+	Port       string // optional numeric port; empty or "0" selects an ephemeral port
+	Cwd        string
+	Env        map[string]string
+	RemoteAddr string // optional host:port for remote DAP attach
 
 	mu     sync.Mutex
 	stream *procRWC
@@ -290,8 +330,21 @@ func ResolveDelvePath(explicit string) (string, error) {
 	return "", fmt.Errorf("adapter: dlv not found; set delvePath, DELVE_PATH, install on PATH, or fetch into bin/dlv")
 }
 
-// Spawn launches Delve in DAP mode on a loopback TCP port.
+// Spawn launches Delve in DAP mode on a loopback TCP port, or dials RemoteAddr
+// directly without spawning a subprocess when RemoteAddr is configured.
 func (b *DelveBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWriteCloser, error) {
+	if b.RemoteAddr != "" {
+		dialer := net.Dialer{Timeout: 5 * time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", b.RemoteAddr)
+		if err != nil {
+			return nil, fmt.Errorf("adapter: dial remote delve %s: %w", b.RemoteAddr, err)
+		}
+		p := &procRWC{conn: conn}
+		b.mu.Lock()
+		b.stream = p
+		b.mu.Unlock()
+		return p, nil
+	}
 	listen, err := delveListenAddress(b.Port)
 	if err != nil {
 		return nil, err
@@ -428,6 +481,9 @@ func (b *DelveBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pr
 	if b.Cwd != "" {
 		args["cwd"] = b.Cwd
 	}
+	if len(b.Env) > 0 {
+		args["env"] = cloneEnv(b.Env)
+	}
 	if len(programArgs) > 0 {
 		args["args"] = programArgs
 	}
@@ -444,8 +500,19 @@ func (*DelveBackend) CoreArgs(programPath, coreFilePath string) (map[string]any,
 	}, nil
 }
 
-// AttachArgs constructs Delve DAP attach arguments for a live process ID.
-func (*DelveBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
+// AttachArgs constructs Delve DAP attach arguments for a live process ID or remote server.
+func (b *DelveBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
+	if b.RemoteAddr != "" && processID <= 0 {
+		args := map[string]any{
+			"request":     "attach",
+			"mode":        "remote",
+			"stopOnEntry": stopOnEntry,
+		}
+		if programPath != "" {
+			args["program"] = programPath
+		}
+		return args, nil
+	}
 	args := map[string]any{
 		"request":     "attach",
 		"mode":        "local",
@@ -489,6 +556,7 @@ type BashBackend struct {
 	MkfifoPath  string
 	PkillPath   string
 	Cwd         string
+	Env         map[string]string
 
 	mu     sync.Mutex
 	stream *procRWC
@@ -577,6 +645,9 @@ func (b *BashBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pro
 		if b.Cwd != "" {
 			args["cwd"] = b.Cwd
 		}
+		if len(b.Env) > 0 {
+			args["env"] = cloneEnv(b.Env)
+		}
 		if len(programArgs) > 0 {
 			args["args"] = programArgs
 		}
@@ -610,6 +681,9 @@ func (b *BashBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pro
 	if b.Cwd != "" {
 		args["cwd"] = b.Cwd
 	}
+	if len(b.Env) > 0 {
+		args["env"] = cloneEnv(b.Env)
+	}
 	if stopOnEntry {
 		args["stopOnEntry"] = true
 	}
@@ -634,6 +708,9 @@ type PipeBackend struct {
 	RWC            io.ReadWriteCloser
 	ID             string
 	Cwd            string
+	Env            map[string]string
+	Target         string
+	RemoteAddr     string
 	LaunchAfterCfg bool
 	OnClose        func() error
 	mu             sync.Mutex
@@ -695,16 +772,26 @@ func (p *PipeBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pro
 	if p.Cwd != "" {
 		args["cwd"] = p.Cwd
 	}
+	if len(p.Env) > 0 {
+		args["env"] = cloneEnv(p.Env)
+	}
 	return args, nil
 }
 
 // AttachArgs constructs generic attach arguments for test adapters.
-func (*PipeBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
-	return map[string]any{
-		"pid":         processID,
+func (p *PipeBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
+	args := map[string]any{
 		"program":     programPath,
 		"stopOnEntry": stopOnEntry,
-	}, nil
+	}
+	if p.Target != "" {
+		args["target"] = p.Target
+	} else if p.RemoteAddr != "" {
+		args["remoteAddr"] = p.RemoteAddr
+	} else {
+		args["pid"] = processID
+	}
+	return args, nil
 }
 
 // CoreArgs constructs generic core dump arguments for test adapters.

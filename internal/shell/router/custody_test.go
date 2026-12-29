@@ -166,3 +166,124 @@ func TestCustodyDefectAndFix(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestReverseRequestRejectsUnsupportedWithoutBlockingPump(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	sc := dapwire.NewConn(serverEnd)
+	defer sc.Close()
+
+	gotRevResp := make(chan dapwire.Envelope, 1)
+	go func() {
+		// Send an unsolicited runInTerminal reverse request first.
+		req, _ := dapwire.BuildRequest(77, "runInTerminal", map[string]any{"args": []string{"echo", "hi"}})
+		_ = sc.WriteRaw(req)
+		for {
+			env, _, err := sc.ReadEnvelope()
+			if err != nil {
+				return
+			}
+			switch env.Type {
+			case "response":
+				if env.Command == "runInTerminal" {
+					gotRevResp <- env
+				}
+			case "request":
+				resp, _ := dapwire.BuildResponse(88, env.Seq, env.Command, true, "", map[string]any{
+					"threads": []map[string]any{{"id": 1, "name": "main"}},
+				})
+				_ = sc.WriteRaw(resp)
+			}
+		}
+	}()
+
+	r := New()
+	defer r.CloseAll(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	sid, _, err := r.Spawn(ctx, &adapter.PipeBackend{RWC: clientEnd, ID: "rev"}, nil)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	if _, err := r.Call(ctx, sid, "threads", nil); err != nil {
+		t.Fatalf("threads call failed: %v", err)
+	}
+
+	select {
+	case env := <-gotRevResp:
+		if env.Success || env.RequestSeq != 77 {
+			t.Fatalf("expected failed response to reverse req seq 77, got %+v", env)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for reverse request rejection response")
+	}
+}
+
+func TestSlowReverseRequestDoesNotStallPump(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	sc := dapwire.NewConn(serverEnd)
+	defer sc.Close()
+
+	revStarted := make(chan struct{})
+	revRelease := make(chan struct{})
+	gotRevResp := make(chan dapwire.Envelope, 1)
+
+	go func() {
+		req, _ := dapwire.BuildRequest(55, "startDebugging", map[string]any{"request": "attach", "configuration": map[string]any{}})
+		_ = sc.WriteRaw(req)
+		for {
+			env, _, err := sc.ReadEnvelope()
+			if err != nil {
+				return
+			}
+			switch env.Type {
+			case "response":
+				if env.Command == "startDebugging" {
+					gotRevResp <- env
+				}
+			case "request":
+				resp, _ := dapwire.BuildResponse(56, env.Seq, env.Command, true, "", map[string]any{
+					"threads": []map[string]any{{"id": 1, "name": "main"}},
+				})
+				_ = sc.WriteRaw(resp)
+			}
+		}
+	}()
+
+	r := New()
+	defer r.CloseAll(context.Background())
+	r.SetReverseRequestHandler(func(ctx context.Context, req ReverseRequest) (any, error) {
+		close(revStarted)
+		select {
+		case <-revRelease:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	sid, _, err := r.Spawn(ctx, &adapter.PipeBackend{RWC: clientEnd, ID: "slow-rev"}, nil)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	<-revStarted
+	// While startDebugging handler is blocked, normal Call must still complete immediately.
+	if _, err := r.Call(ctx, sid, "threads", nil); err != nil {
+		t.Fatalf("pump stalled during slow reverse request: %v", err)
+	}
+	close(revRelease)
+
+	select {
+	case env := <-gotRevResp:
+		if !env.Success || env.RequestSeq != 55 {
+			t.Fatalf("expected successful startDebugging response for seq 55, got %+v", env)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for unblocked reverse request response")
+	}
+}

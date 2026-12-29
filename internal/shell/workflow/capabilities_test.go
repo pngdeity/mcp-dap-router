@@ -2,9 +2,11 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -421,5 +423,459 @@ func TestAttachSynthesizesStopWhenAdapterOmitsStoppedEvent(t *testing.T) {
 	})
 	if err != nil || ev.Result != "77" {
 		t.Fatalf("Evaluate after silent attach: res=%+v err=%v", ev, err)
+	}
+}
+
+func TestStartDebuggingSpawnsChildSessionAndInheritsBreakpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	spawnCount := 0
+	childSawBP := false
+	childSawCfg := false
+	startDebugRespOK := make(chan bool, 1)
+
+	r := router.New()
+	t.Cleanup(func() { r.CloseAll(context.Background()) })
+	subID, evCh := r.Subscribe()
+	defer r.Unsubscribe(subID)
+
+	svc := New(r, func(BackendConfig) (adapter.Backend, error) {
+		mu.Lock()
+		spawnCount++
+		isParent := spawnCount == 1
+		mu.Unlock()
+
+		c1, c2 := net.Pipe()
+		sc := dapwire.NewConn(c2)
+		go func() {
+			defer sc.Close()
+			seq := int32(0)
+			next := func() int32 {
+				seq++
+				return seq
+			}
+			for {
+				env, raw, err := sc.ReadEnvelope()
+				if err != nil {
+					return
+				}
+				if env.Type == "response" && env.Command == "startDebugging" {
+					startDebugRespOK <- env.Success
+					continue
+				}
+				switch env.Command {
+				case "initialize":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"supportsConfigurationDoneRequest": true,
+					})
+					_ = sc.WriteRaw(resp)
+					ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+					_ = sc.WriteRaw(ev)
+				case "launch":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+				case "attach":
+					if !isParent {
+						var req struct {
+							Arguments map[string]any `json:"arguments"`
+						}
+						_ = json.Unmarshal(raw, &req)
+						if b, ok := req.Arguments["child"].(bool); ok && b {
+							mu.Lock()
+							childSawCfg = true
+							mu.Unlock()
+						}
+					}
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+				case "setBreakpoints":
+					if !isParent {
+						var req struct {
+							Arguments struct {
+								Source struct {
+									Path string `json:"path"`
+								} `json:"source"`
+								Breakpoints []struct {
+									Line int `json:"line"`
+								} `json:"breakpoints"`
+							} `json:"arguments"`
+						}
+						_ = json.Unmarshal(raw, &req)
+						if req.Arguments.Source.Path == "/tmp/parent.c" && len(req.Arguments.Breakpoints) == 1 && req.Arguments.Breakpoints[0].Line == 17 {
+							mu.Lock()
+							childSawBP = true
+							mu.Unlock()
+						}
+					}
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"breakpoints": []map[string]any{{"id": 1, "verified": true, "line": 17}},
+					})
+					_ = sc.WriteRaw(resp)
+				case "configurationDone":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					if isParent {
+						req, _ := dapwire.BuildRequest(next(), "startDebugging", map[string]any{
+							"request":       "attach",
+							"configuration": map[string]any{"child": true},
+						})
+						_ = sc.WriteRaw(req)
+					}
+					ev, _ := dapwire.BuildEvent(next(), "stopped", map[string]any{"reason": "entry", "threadId": 1})
+					_ = sc.WriteRaw(ev)
+				case "stackTrace":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"stackFrames": []map[string]any{{"id": 0, "name": "main", "line": 17, "column": 1}},
+					})
+					_ = sc.WriteRaw(resp)
+				case "disconnect":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					return
+				default:
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+				}
+			}
+		}()
+		return &adapter.PipeBackend{RWC: c1, ID: "childtest"}, nil
+	})
+
+	parent, err := svc.Launch(ctx, LaunchParams{
+		Debugger:    "gdb",
+		Mode:        "binary",
+		Path:        "/tmp/parent",
+		Breakpoints: []BreakpointSpec{{File: "/tmp/parent.c", Line: 17}},
+		StopOnEntry: true,
+	})
+	if err != nil {
+		t.Fatalf("Launch parent: %v", err)
+	}
+
+	select {
+	case ok := <-startDebugRespOK:
+		if !ok {
+			t.Fatal("parent received success=false for startDebugging")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for startDebugging response on parent")
+	}
+
+	var childEvent router.RouterEvent
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Event == "child_session_started" {
+				childEvent = ev
+				goto gotChild
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for child_session_started event")
+		}
+	}
+gotChild:
+	if childEvent.ParentID != parent.SessionID {
+		t.Fatalf("expected child_session_started ParentID=%d, got %+v", parent.SessionID, childEvent)
+	}
+	if r.ParentID(childEvent.ServerID) != parent.SessionID {
+		t.Fatalf("Router.ParentID(%d) = %d, want %d", childEvent.ServerID, r.ParentID(childEvent.ServerID), parent.SessionID)
+	}
+
+	mu.Lock()
+	sawBP, sawCfg := childSawBP, childSawCfg
+	mu.Unlock()
+	if !sawBP || !sawCfg {
+		t.Fatalf("expected child to receive inherited BP and config: sawBP=%t sawCfg=%t", sawBP, sawCfg)
+	}
+}
+
+func TestUnsupportedReverseRequestRejectedCleanly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rejCh := make(chan struct {
+		success bool
+		message string
+	}, 1)
+
+	c1, c2 := net.Pipe()
+	sc := dapwire.NewConn(c2)
+	go func() {
+		defer sc.Close()
+		seq := int32(0)
+		next := func() int32 {
+			seq++
+			return seq
+		}
+		for {
+			env, _, err := sc.ReadEnvelope()
+			if err != nil {
+				return
+			}
+			if env.Type == "response" && env.Command == "runInTerminal" {
+				rejCh <- struct {
+					success bool
+					message string
+				}{success: env.Success, message: env.Message}
+				continue
+			}
+			switch env.Command {
+			case "initialize":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"supportsConfigurationDoneRequest": true,
+				})
+				_ = sc.WriteRaw(resp)
+				ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+				_ = sc.WriteRaw(ev)
+			case "configurationDone":
+				req, _ := dapwire.BuildRequest(next(), "runInTerminal", map[string]any{
+					"args": []string{"echo", "hi"},
+				})
+				_ = sc.WriteRaw(req)
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+				ev, _ := dapwire.BuildEvent(next(), "stopped", map[string]any{"reason": "entry", "threadId": 1})
+				_ = sc.WriteRaw(ev)
+			case "stackTrace":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"stackFrames": []map[string]any{{"id": 0, "name": "main", "line": 1, "column": 1}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "evaluate":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{"result": "42"})
+				_ = sc.WriteRaw(resp)
+			case "disconnect":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+				return
+			default:
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+			}
+		}
+	}()
+
+	r := router.New()
+	t.Cleanup(func() { r.CloseAll(context.Background()) })
+	svc := New(r, func(BackendConfig) (adapter.Backend, error) {
+		return &adapter.PipeBackend{RWC: c1, ID: "revrej"}, nil
+	})
+
+	res, err := svc.Launch(ctx, LaunchParams{Mode: "binary", Path: "/tmp/a", StopOnEntry: true})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	select {
+	case rej := <-rejCh:
+		if rej.success || !strings.Contains(rej.message, "runInTerminal") {
+			t.Fatalf("unexpected runInTerminal rejection: %+v", rej)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runInTerminal rejection")
+	}
+	ev, err := svc.Evaluate(ctx, EvaluateParams{SessionID: FlexInt(res.SessionID), Expression: "40+2"})
+	if err != nil || ev.Result != "42" {
+		t.Fatalf("subsequent Evaluate failed after reverse request rejection: res=%+v err=%v", ev, err)
+	}
+}
+
+func TestConditionalLogpointDataBPAndReadMemoryCapabilityGating(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Minimal adapter with NONE of the optional Milestone 1 capabilities.
+	svcMin := startCapFakeAdapter(t, map[string]any{"supportsConfigurationDoneRequest": true})
+	minRes, err := svcMin.Launch(ctx, LaunchParams{Mode: "binary", Path: "/tmp/min", StopOnEntry: true})
+	if err != nil {
+		t.Fatalf("Launch min: %v", err)
+	}
+	minSID := FlexInt(minRes.SessionID)
+	if _, err := svcMin.SetBreakpoints(ctx, BreakpointParams{SessionID: minSID, File: "/tmp/a.c", Lines: []int{10}, Condition: "x==1"}); err == nil {
+		t.Fatal("expected conditional breakpoint rejection")
+	}
+	if _, err := svcMin.SetBreakpoints(ctx, BreakpointParams{SessionID: minSID, File: "/tmp/a.c", Lines: []int{10}, HitCondition: ">=2"}); err == nil {
+		t.Fatal("expected hitCondition rejection")
+	}
+	if _, err := svcMin.SetBreakpoints(ctx, BreakpointParams{SessionID: minSID, File: "/tmp/a.c", Lines: []int{10}, LogMessage: "val={x}"}); err == nil {
+		t.Fatal("expected logMessage rejection")
+	}
+	if _, err := svcMin.DataBreakpointInfo(ctx, DataBreakpointInfoParams{SessionID: minSID, Name: "x"}); err == nil {
+		t.Fatal("expected DataBreakpointInfo rejection")
+	}
+	if _, err := svcMin.SetDataBreakpoints(ctx, SetDataBreakpointsParams{SessionID: minSID, Breakpoints: []DataBreakpointSpec{{DataID: "d1"}}}); err == nil {
+		t.Fatal("expected SetDataBreakpoints rejection")
+	}
+	if _, err := svcMin.ReadMemory(ctx, ReadMemoryParams{SessionID: minSID, MemoryReference: "0x1000", Count: 4}); err == nil {
+		t.Fatal("expected ReadMemory rejection")
+	}
+
+	// Adapter with all Milestone 1 capabilities EXCEPT supportsDataBreakpointBytes.
+	var mu sync.Mutex
+	var lastDataInfo map[string]any
+	c1, c2 := net.Pipe()
+	sc := dapwire.NewConn(c2)
+	go func() {
+		defer sc.Close()
+		seq := int32(0)
+		next := func() int32 {
+			seq++
+			return seq
+		}
+		for {
+			env, raw, err := sc.ReadEnvelope()
+			if err != nil {
+				return
+			}
+			switch env.Command {
+			case "initialize":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"supportsConfigurationDoneRequest":  true,
+					"supportsConditionalBreakpoints":    true,
+					"supportsHitConditionalBreakpoints": true,
+					"supportsLogPoints":                 true,
+					"supportsDataBreakpoints":           true,
+					"supportsReadMemoryRequest":         true,
+				})
+				_ = sc.WriteRaw(resp)
+				ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+				_ = sc.WriteRaw(ev)
+			case "configurationDone":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+				ev, _ := dapwire.BuildEvent(next(), "stopped", map[string]any{"reason": "entry", "threadId": 1})
+				_ = sc.WriteRaw(ev)
+			case "stackTrace":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"stackFrames": []map[string]any{{"id": 0, "name": "main", "line": 10, "column": 1}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "scopes":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"scopes": []map[string]any{{"name": "Locals", "variablesReference": 9}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "variables":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"variables": []map[string]any{{"name": "x", "value": "1", "variablesReference": 0}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "setBreakpoints":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"breakpoints": []map[string]any{{"id": 3, "verified": true, "line": 10}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "dataBreakpointInfo":
+				var req struct {
+					Arguments map[string]any `json:"arguments"`
+				}
+				_ = json.Unmarshal(raw, &req)
+				mu.Lock()
+				lastDataInfo = req.Arguments
+				mu.Unlock()
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"dataId":      "wp:x",
+					"description": "x write",
+					"accessTypes": []string{"write", "readWrite"},
+					"canPersist":  false,
+				})
+				_ = sc.WriteRaw(resp)
+			case "setDataBreakpoints":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"breakpoints": []map[string]any{{"id": 4, "verified": true}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "readMemory":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"address":         "0x2000",
+					"data":            "RDMiEQ==",
+					"unreadableBytes": 4,
+				})
+				_ = sc.WriteRaw(resp)
+			case "disconnect":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+				return
+			default:
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+			}
+		}
+	}()
+
+	r := router.New()
+	t.Cleanup(func() { r.CloseAll(context.Background()) })
+	svcFull := New(r, func(BackendConfig) (adapter.Backend, error) {
+		return &adapter.PipeBackend{RWC: c1, ID: "m1full"}, nil
+	})
+	fullRes, err := svcFull.Launch(ctx, LaunchParams{Mode: "binary", Path: "/tmp/full", StopOnEntry: true, FullContext: true})
+	if err != nil {
+		t.Fatalf("Launch full: %v", err)
+	}
+	sid := FlexInt(fullRes.SessionID)
+
+	if _, err := svcFull.SetBreakpoints(ctx, BreakpointParams{
+		SessionID:    sid,
+		File:         "/tmp/a.c",
+		Lines:        []int{10},
+		Condition:    "x == 1",
+		HitCondition: ">=2",
+		LogMessage:   "hit {x}",
+	}); err != nil {
+		t.Fatalf("SetBreakpoints conditional: %v", err)
+	}
+	bpInfo, err := svcFull.Info(ctx, InfoParams{SessionID: sid, Type: "breakpoints"})
+	if err != nil || !strings.Contains(bpInfo, "when x == 1") || !strings.Contains(bpInfo, "hit >=2") || !strings.Contains(bpInfo, "log hit {x}") {
+		t.Fatalf("unexpected Info(breakpoints): %q err=%v", bpInfo, err)
+	}
+
+	// supportsDataBreakpointBytes is false, so asAddress/bytes must be rejected.
+	if _, err := svcFull.DataBreakpointInfo(ctx, DataBreakpointInfoParams{SessionID: sid, Name: "0x2000", AsAddress: true}); err == nil {
+		t.Fatal("expected supportsDataBreakpointBytes rejection for asAddress")
+	}
+	if _, err := svcFull.DataBreakpointInfo(ctx, DataBreakpointInfoParams{SessionID: sid, Name: "x", Bytes: 4}); err == nil {
+		t.Fatal("expected supportsDataBreakpointBytes rejection for bytes")
+	}
+
+	// Explicit frameId (raw 0 behind VirtualID) and variablesReference (raw 9 behind VirtualID).
+	frameVID := FlexInt(fullRes.TopFrame.ID)
+	scopeVID := FlexInt(fullRes.Context.Scopes[0].VariablesReference)
+	di, err := svcFull.DataBreakpointInfo(ctx, DataBreakpointInfoParams{
+		SessionID:          sid,
+		Name:               "x",
+		FrameID:            &frameVID,
+		VariablesReference: &scopeVID,
+	})
+	if err != nil || !di.Available || di.DataID != "wp:x" {
+		t.Fatalf("DataBreakpointInfo: %+v err=%v", di, err)
+	}
+	mu.Lock()
+	gotFrame, hasFrame := lastDataInfo["frameId"].(float64)
+	gotRef, hasRef := lastDataInfo["variablesReference"].(float64)
+	mu.Unlock()
+	if !hasFrame || gotFrame != 0 || !hasRef || gotRef != 9 {
+		t.Fatalf("expected raw frameId=0 and variablesReference=9, got %#v", lastDataInfo)
+	}
+
+	// Invalid accessType rejected.
+	if _, err := svcFull.SetDataBreakpoints(ctx, SetDataBreakpointsParams{
+		SessionID:   sid,
+		Breakpoints: []DataBreakpointSpec{{DataID: "wp:x", AccessType: "execute"}},
+	}); err == nil {
+		t.Fatal("expected invalid accessType error")
+	}
+	dbpRes, err := svcFull.SetDataBreakpoints(ctx, SetDataBreakpointsParams{
+		SessionID:   sid,
+		Breakpoints: []DataBreakpointSpec{{DataID: "wp:x", AccessType: "write"}},
+	})
+	if err != nil || len(dbpRes.Breakpoints) != 1 || !dbpRes.Breakpoints[0].Verified {
+		t.Fatalf("SetDataBreakpoints: %+v err=%v", dbpRes, err)
+	}
+
+	mem, err := svcFull.ReadMemory(ctx, ReadMemoryParams{SessionID: sid, MemoryReference: "0x2000", Count: 4})
+	if err != nil || mem.ByteCount != 4 || mem.UnreadableBytes != 4 || !strings.Contains(mem.HexDump, "44 33 22 11") {
+		t.Fatalf("ReadMemory: %+v err=%v", mem, err)
 	}
 }

@@ -23,9 +23,17 @@ import (
 type fakeState struct {
 	mu            sync.Mutex
 	lastCwd       string
+	lastEnv       map[string]string
+	lastHost      string
+	lastPort      string
+	lastTarget    string
 	lastProgram   string
 	sawFuncBPCall bool
 	lastFuncBPs   []any
+	lastLineBPs   []map[string]any
+	lastDataBPs   []map[string]any
+	lastDataInfo  map[string]any
+	lastReadMem   map[string]any
 }
 
 func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
@@ -34,6 +42,10 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 	factory := func(cfg workflow.BackendConfig) (adapter.Backend, error) {
 		st.mu.Lock()
 		st.lastCwd = cfg.Cwd
+		st.lastEnv = cfg.Env
+		st.lastHost = cfg.Host
+		st.lastPort = cfg.Port
+		st.lastTarget = cfg.RemoteTarget
 		st.mu.Unlock()
 		c1, c2 := net.Pipe()
 		sc := dapwire.NewConn(c2)
@@ -58,9 +70,17 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 				}
 				switch env.Command {
 				case "initialize":
-					sendResp(env.Seq, env.Command, map[string]any{"supportsConfigurationDoneRequest": true})
+					sendResp(env.Seq, env.Command, map[string]any{
+						"supportsConfigurationDoneRequest":  true,
+						"supportsConditionalBreakpoints":    true,
+						"supportsHitConditionalBreakpoints": true,
+						"supportsLogPoints":                 true,
+						"supportsDataBreakpoints":           true,
+						"supportsDataBreakpointBytes":       true,
+						"supportsReadMemoryRequest":         true,
+					})
 					sendEvent("initialized", nil)
-				case "launch":
+				case "launch", "attach":
 					var req struct {
 						Arguments map[string]any `json:"arguments"`
 					}
@@ -71,6 +91,21 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 						st.mu.Unlock()
 					}
 					sendResp(env.Seq, env.Command, nil)
+				case "setBreakpoints":
+					var req struct {
+						Arguments struct {
+							Breakpoints []map[string]any `json:"breakpoints"`
+						} `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					st.mu.Lock()
+					st.lastLineBPs = req.Arguments.Breakpoints
+					st.mu.Unlock()
+					respBPs := make([]map[string]any, 0, len(req.Arguments.Breakpoints))
+					for i, bp := range req.Arguments.Breakpoints {
+						respBPs = append(respBPs, map[string]any{"id": i + 1, "verified": true, "line": bp["line"]})
+					}
+					sendResp(env.Seq, env.Command, map[string]any{"breakpoints": respBPs})
 				case "setFunctionBreakpoints":
 					var req struct {
 						Arguments struct {
@@ -83,6 +118,47 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 					st.lastFuncBPs = req.Arguments.Breakpoints
 					st.mu.Unlock()
 					sendResp(env.Seq, env.Command, map[string]any{"breakpoints": []any{}})
+				case "dataBreakpointInfo":
+					var req struct {
+						Arguments map[string]any `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					st.mu.Lock()
+					st.lastDataInfo = req.Arguments
+					st.mu.Unlock()
+					sendResp(env.Seq, env.Command, map[string]any{
+						"dataId":      "watch:magic",
+						"description": "magic (4 bytes)",
+						"accessTypes": []string{"read", "write", "readWrite"},
+						"canPersist":  true,
+					})
+				case "setDataBreakpoints":
+					var req struct {
+						Arguments struct {
+							Breakpoints []map[string]any `json:"breakpoints"`
+						} `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					st.mu.Lock()
+					st.lastDataBPs = req.Arguments.Breakpoints
+					st.mu.Unlock()
+					respBPs := make([]map[string]any, 0, len(req.Arguments.Breakpoints))
+					for i := range req.Arguments.Breakpoints {
+						respBPs = append(respBPs, map[string]any{"id": 50 + i, "verified": true})
+					}
+					sendResp(env.Seq, env.Command, map[string]any{"breakpoints": respBPs})
+				case "readMemory":
+					var req struct {
+						Arguments map[string]any `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					st.mu.Lock()
+					st.lastReadMem = req.Arguments
+					st.mu.Unlock()
+					sendResp(env.Seq, env.Command, map[string]any{
+						"address": "0x1000",
+						"data":    "RDMiEQ==",
+					})
 				case "configurationDone":
 					sendResp(env.Seq, env.Command, nil)
 					sendEvent("stopped", map[string]any{"reason": "entry", "threadId": 1})
@@ -258,5 +334,109 @@ func TestCLITimeoutExpiresOnSilentDaemon(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("CLI did not honor --timeout: took %v", time.Since(start))
+	}
+}
+
+func TestCLIMilestone1FlagsAndSubcommands(t *testing.T) {
+	sock, st, cleanup := startTestDaemon(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	var stdout, stderr bytes.Buffer
+
+	// Invalid --env without '=' must fail loudly.
+	if err := run(ctx, []string{"launch", "--socket", sock, "--no-autospawn", "--path", "/tmp/a", "--env", "NOEQUALS"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for --env without '='")
+	}
+
+	// launch with repeatable --env overrides.
+	if err := run(ctx, []string{
+		"launch", "--socket", sock, "--no-autospawn",
+		"--path", "/tmp/prog", "--env", "FOO=bar", "--env", "EMPTY=", "--stop-on-entry", "--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("launch --env: %v (stderr=%s)", err, stderr.String())
+	}
+	st.mu.Lock()
+	gotEnv := st.lastEnv
+	st.mu.Unlock()
+	if gotEnv["FOO"] != "bar" || gotEnv["EMPTY"] != "" || len(gotEnv) != 2 {
+		t.Fatalf("unexpected launch env: %#v", gotEnv)
+	}
+
+	// Conditional / hit-condition / logpoint bp flags.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"bp", "--socket", sock, "--session", "1",
+		"--file", "/tmp/a.c", "--lines", "10",
+		"--condition", "x > 5", "--hit-condition", ">=2", "--log-message", "hi {x}",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("bp conditional: %v", err)
+	}
+	st.mu.Lock()
+	lineBPs := st.lastLineBPs
+	st.mu.Unlock()
+	if len(lineBPs) != 1 || lineBPs[0]["condition"] != "x > 5" || lineBPs[0]["hitCondition"] != ">=2" || lineBPs[0]["logMessage"] != "hi {x}" {
+		t.Fatalf("unexpected conditional bp payload: %#v", lineBPs)
+	}
+
+	// data-bp-info, data-bp, and data-bp --clear.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"data-bp-info", "--socket", sock, "--session", "1", "--name", "magic", "--as-address", "--bytes", "4",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("data-bp-info: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "watch:magic") {
+		t.Fatalf("unexpected data-bp-info output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"data-bp", "--socket", sock, "--session", "1", "--data-id", "watch:magic", "--access-type", "write",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("data-bp: %v", err)
+	}
+	st.mu.Lock()
+	dbps := st.lastDataBPs
+	st.mu.Unlock()
+	if len(dbps) != 1 || dbps[0]["dataId"] != "watch:magic" || dbps[0]["accessType"] != "write" {
+		t.Fatalf("unexpected data-bp payload: %#v", dbps)
+	}
+
+	stdout.Reset()
+	if err := run(ctx, []string{"data-bp", "--socket", sock, "--session", "1", "--clear"}, &stdout, &stderr); err != nil {
+		t.Fatalf("data-bp --clear: %v", err)
+	}
+	st.mu.Lock()
+	cleared := st.lastDataBPs
+	st.mu.Unlock()
+	if len(cleared) != 0 {
+		t.Fatalf("expected cleared data breakpoints, got %#v", cleared)
+	}
+
+	// read-memory formats base64 payload 0x44 0x33 0x22 0x11 into hex dump.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"read-memory", "--socket", sock, "--session", "1", "--memory-ref", "0x1000", "--count", "4",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("read-memory: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "44 33 22 11") || !strings.Contains(stdout.String(), "D3\"") {
+		t.Fatalf("unexpected read-memory output: %q", stdout.String())
+	}
+
+	// Remote attach with --host and --port.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"attach", "--socket", sock, "--no-autospawn", "--debugger", "delve",
+		"--host", "127.0.0.1", "--port", "2345", "--stop-on-entry",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("attach remote: %v", err)
+	}
+	st.mu.Lock()
+	gotHost, gotPort := st.lastHost, st.lastPort
+	st.mu.Unlock()
+	if gotHost != "127.0.0.1" || gotPort != "2345" {
+		t.Fatalf("unexpected remote attach config: host=%q port=%q", gotHost, gotPort)
 	}
 }

@@ -156,13 +156,29 @@ func (s *Server) clearOwner(sid core.ServerID) {
 	s.mu.Unlock()
 }
 
+func (s *Server) ownerOf(sid core.ServerID) *mcp.ServerSession {
+	cur := sid
+	for i := 0; i < 16 && cur != 0; i++ {
+		s.mu.Lock()
+		owner := s.owners[cur]
+		s.mu.Unlock()
+		if owner != nil {
+			return owner
+		}
+		parent := s.svc.Router().ParentID(cur)
+		if parent == 0 || parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+	return nil
+}
+
 func (s *Server) canSeeSession(sid core.ServerID, sess *mcp.ServerSession) bool {
 	if sess == nil {
 		return true
 	}
-	s.mu.Lock()
-	owner := s.owners[sid]
-	s.mu.Unlock()
+	owner := s.ownerOf(sid)
 	return owner == nil || owner == sess
 }
 
@@ -174,9 +190,7 @@ func (s *Server) checkOwner(sid workflow.FlexInt, c caller) error {
 	if n <= 0 || n > math.MaxUint16 {
 		return nil
 	}
-	s.mu.Lock()
-	owner := s.owners[core.ServerID(n)]
-	s.mu.Unlock()
+	owner := s.ownerOf(core.ServerID(n))
 	if owner != nil && owner != c.session {
 		return fmt.Errorf("session %d belongs to a different MCP client session", n)
 	}
@@ -267,7 +281,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_attach",
-		Description: "Attach a new isolated DAP debug session (gdb, delve, or dotnet/netcoredbg) to a live process ID.",
+		Description: "Attach a new isolated DAP debug session (gdb, delve, or dotnet/netcoredbg) to a live process ID or remote target (host/port/target).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
 		return s.handleAttach(ctx, callerFromRequest(req), in)
 	})
@@ -330,7 +344,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_breakpoint",
-		Description: "Set line breakpoints for a file and/or function breakpoints in a session.",
+		Description: "Set line breakpoints for a file and/or function breakpoints in a session, including optional condition, hitCondition, and logMessage (capability-gated).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.BreakpointParams) (*mcp.CallToolResult, any, error) {
 		return s.handleBreakpoint(ctx, callerFromRequest(req), in)
 	})
@@ -368,6 +382,27 @@ func (s *Server) registerTools() {
 		Description: "Disassemble instructions around a memoryReference when supported by the adapter (capability-gated).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.DisassembleParams) (*mcp.CallToolResult, any, error) {
 		return s.handleDisassemble(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_data_breakpoint_info",
+		Description: "Query whether a variable, expression, or address supports a watchpoint / data breakpoint (capability-gated).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.DataBreakpointInfoParams) (*mcp.CallToolResult, any, error) {
+		return s.handleDataBreakpointInfo(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_data_breakpoints",
+		Description: "Replace all watchpoints / data breakpoints on a session (capability-gated).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.SetDataBreakpointsParams) (*mcp.CallToolResult, any, error) {
+		return s.handleDataBreakpoints(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_read_memory",
+		Description: "Read raw bytes from debuggee memory around a memoryReference and return a hex+ASCII dump (capability-gated).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.ReadMemoryParams) (*mcp.CallToolResult, any, error) {
+		return s.handleReadMemory(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
@@ -491,6 +526,39 @@ func (s *Server) handleDisassemble(ctx context.Context, c caller, in workflow.Di
 	return textResult(res.FormatText()), nil, nil
 }
 
+func (s *Server) handleDataBreakpointInfo(ctx context.Context, c caller, in workflow.DataBreakpointInfoParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
+	res, err := s.svc.DataBreakpointInfo(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleDataBreakpoints(ctx context.Context, c caller, in workflow.SetDataBreakpointsParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
+	res, err := s.svc.SetDataBreakpoints(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleReadMemory(ctx context.Context, c caller, in workflow.ReadMemoryParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
+	res, err := s.svc.ReadMemory(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
 func (s *Server) handleSessions(_ context.Context, c caller) (*mcp.CallToolResult, any, error) {
 	all := s.svc.ListSessions()
 	var b strings.Builder
@@ -500,8 +568,12 @@ func (s *Server) handleSessions(_ context.Context, c caller) (*mcp.CallToolResul
 			continue
 		}
 		count++
-		fmt.Fprintf(&b, "session %d (epoch %d, %s): phase=%s stopped=%t orphans=%d\n",
-			info.ServerID, info.Epoch, info.AdapterID, info.Phase, info.Stopped, info.OrphanDrops)
+		parentNote := ""
+		if info.ParentID != 0 {
+			parentNote = fmt.Sprintf(" parent=%d", info.ParentID)
+		}
+		fmt.Fprintf(&b, "session %d (epoch %d, %s)%s: phase=%s stopped=%t orphans=%d\n",
+			info.ServerID, info.Epoch, info.AdapterID, parentNote, info.Phase, info.Stopped, info.OrphanDrops)
 	}
 	if count == 0 {
 		return textResult("No active sessions."), nil, nil

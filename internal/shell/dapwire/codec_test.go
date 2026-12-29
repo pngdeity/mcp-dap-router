@@ -60,6 +60,16 @@ func TestFramingRoundTripAndFragmentation(t *testing.T) {
 	if !bytes.Contains(raw, []byte(`"frameId":0`)) {
 		t.Fatalf("expected frameId:0 in raw frame, got %s", raw)
 	}
+	var args map[string]any
+	if err := json.Unmarshal(env.Arguments, &args); err != nil {
+		t.Fatalf("unmarshal envelope.Arguments: %v", err)
+	}
+	if args["expression"] != "x" {
+		t.Fatalf("expected arguments.expression == x, got %#v", args)
+	}
+	if v, ok := args["frameId"].(float64); !ok || v != 0 {
+		t.Fatalf("expected arguments.frameId == 0, got %#v", args["frameId"])
+	}
 	_ = w
 }
 
