@@ -99,24 +99,41 @@ func emitStruct(w *strings.Builder, name, doc string, props map[string]*prop, re
 	for _, k := range keys {
 		v := props[k]
 		gt := goType(v)
+		isEnum := false
 		if e, ok := enums[k]; ok && len(e) > 0 {
 			gt = name + fieldName(k)
+			isEnum = true
 		}
+		gt = fieldGoType(gt, req[k], isEnum)
 		fmt.Fprintf(w, "\t// %s\n", oneLine(strings.TrimSpace(v.Description)))
 		fmt.Fprintf(w, "\t%s %s `json:\"%s\"`\n", fieldName(k), gt, jsonTag(k, req[k]))
 	}
 	w.WriteString("}\n\n")
 }
 
-// notNeeded lists definitions that are abstract bases or wire meta-objects.
-// Emitting them would add unusable types; their fields are flattened into the
-// concrete defs that reference them.
+// fieldGoType makes optional numeric, boolean, and struct fields pointers so
+// zero values such as GDB's frameId: 0 or stopOnEntry: false serialize instead
+// of being dropped by omitempty. Strings, enums, slices, maps, and any stay
+// value types for ergonomic Go use.
+func fieldGoType(gt string, required, isEnum bool) string {
+	if required || isEnum {
+		return gt
+	}
+	if gt == "string" || gt == "any" || strings.HasPrefix(gt, "[]") || strings.HasPrefix(gt, "map[") || strings.HasPrefix(gt, "*") {
+		return gt
+	}
+	return "*" + gt
+}
+
+// notNeeded lists definitions that are abstract protocol bases. Emitting them
+// would add unusable types; their fields are flattened into the concrete defs
+// that reference them. Message is intentionally NOT excluded because
+// ErrorResponseBody.Error references it directly.
 var notNeeded = map[string]bool{
 	"ProtocolMessage": true,
 	"Request":         true,
 	"Response":        true,
 	"Event":           true,
-	"Message":         true,
 }
 
 // goScalar maps a schema scalar to its Go type. DAP 1.71.0 added
@@ -312,6 +329,21 @@ func flatten(d *def, s *schema) (props map[string]*prop, required []string, enum
 			}
 		}
 	}
+	// Merge properties declared directly on d (plain object definitions such as
+	// ProtocolMessage, StackFrame, Variable, EvaluateArguments, Capabilities,
+	// etc. do not use allOf).
+	for k, v := range d.Properties {
+		props[k] = v
+		if len(v.Enum) > 0 {
+			enums[k] = v.Enum
+		}
+	}
+	for _, r := range d.Required {
+		if !seenReq[r] {
+			seenReq[r] = true
+			required = append(required, r)
+		}
+	}
 	if props == nil {
 		props = map[string]*prop{}
 	}
@@ -373,6 +405,16 @@ func main() {
 		if notNeeded[n] {
 			continue
 		}
+		// Launch/Attach arguments allow arbitrary adapter-specific properties
+		// (JSON Schema default additionalProperties: true). Represent them as
+		// open maps so Delve/GDB/Bash-specific keys round-trip without loss.
+		if n == "LaunchRequestArguments" || n == "AttachRequestArguments" {
+			tn := toGo(n)
+			body.WriteString(fmt.Sprintf("// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description))))
+			body.WriteString(fmt.Sprintf("type %s map[string]any\n\n", tn))
+			emittedCount++
+			continue
+		}
 		// Top-level enum defs become a named string type with constants.
 		if len(d.Enum) > 0 && !isRequestResponseEvent(n) {
 			tn := toGo(n)
@@ -394,12 +436,17 @@ func main() {
 			emittedCount++
 			continue
 		}
-		// Event bodies are declared inline in the schema, so promote each one to
-		// a named <Event>Body type and point the event's Body field at it.
-		if strings.HasSuffix(n, "Event") && !strings.HasSuffix(n, "EventBody") {
+		// Event and Response bodies are declared inline in the schema, so promote
+		// each one to a named <Event|Response>Body type and point Body at it.
+		if (strings.HasSuffix(n, "Event") && !strings.HasSuffix(n, "EventBody")) ||
+			(strings.HasSuffix(n, "Response") && !strings.HasSuffix(n, "ResponseBody")) {
 			if ip, ok := props["body"]; ok && ip != nil && len(ip.Properties) > 0 {
+				kind := "response"
+				if strings.HasSuffix(n, "Event") {
+					kind = "event"
+				}
 				bodyType := toGo(n) + "Body"
-				emitStruct(&body, bodyType, "Body of the "+n+" event.", ip.Properties, ip.Required)
+				emitStruct(&body, bodyType, "Body of the "+n+" "+kind+".", ip.Properties, ip.Required)
 				emittedCount++
 				props["body"] = &prop{Ref: "#/definitions/" + bodyType}
 			}
@@ -448,9 +495,12 @@ func main() {
 		for _, k := range keys {
 			v := props[k]
 			gt := goType(v)
+			isEnum := false
 			if e := enumNames[k]; e != "" {
 				gt = e
+				isEnum = true
 			}
+			gt = fieldGoType(gt, req[k], isEnum)
 			if gt == "map[string]any" {
 				needMap = true
 			}

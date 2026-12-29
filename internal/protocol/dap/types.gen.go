@@ -23,12 +23,14 @@ type AttachRequest struct {
 	Arguments AttachRequestArguments `json:"arguments"`
 	//
 	Command AttachRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type AttachRequestType `json:"type"`
 }
 
 // AttachRequestArguments: Arguments for `attach` request. Additional attributes are implementation specific.
-type AttachRequestArguments struct{}
+type AttachRequestArguments map[string]any
 
 // AttachResponseType enumerates the DAP values for the "type" property.
 type AttachResponseType string
@@ -47,14 +49,47 @@ type AttachResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
 	Type AttachResponseType `json:"type"`
 }
 
+// BreakpointReason enumerates the DAP values for the "reason" property.
+type BreakpointReason string
+
+const (
+	BreakpointReasonPending BreakpointReason = "pending"
+	BreakpointReasonFailed  BreakpointReason = "failed"
+)
+
 // Breakpoint: Information about a breakpoint created in `setBreakpoints`, `setFunctionBreakpoints`, `setInstructionBreakpoints`, or `setDataBreakpoints` requests.
-type Breakpoint struct{}
+type Breakpoint struct {
+	// Start position of the source range covered by the breakpoint. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column *int64 `json:"column,omitempty"`
+	// End position of the source range covered by the breakpoint. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based. If no end line is given, then the end column is assumed to be in the start line.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// The end line of the actual range covered by the breakpoint.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// The identifier for the breakpoint. It is needed if breakpoint events are used to update or remove breakpoints.
+	ID *int32 `json:"id,omitempty"`
+	// A memory reference to where the breakpoint is set.
+	InstructionReference string `json:"instructionReference,omitempty"`
+	// The start line of the actual range covered by the breakpoint.
+	Line *int64 `json:"line,omitempty"`
+	// A message about the state of the breakpoint. This is shown to the user and can be used to explain why a breakpoint could not be verified.
+	Message string `json:"message,omitempty"`
+	// The offset from the instruction reference. This can be negative.
+	Offset *int64 `json:"offset,omitempty"`
+	// A machine-readable explanation of why a breakpoint may not be verified. If a breakpoint is verified or a specific reason is not known, the adapter should omit this property. Possible values include: - `pending`: Indicates a breakpoint might be verified in the future, but the adapter cannot verify it in the current state. - `failed`: Indicates a breakpoint was not able to be verified, and the adapter does not believe it can be verified without intervention.
+	Reason BreakpointReason `json:"reason,omitempty"`
+	// The source where the breakpoint is located.
+	Source *Source `json:"source,omitempty"`
+	// If true, the breakpoint could be set (but not necessarily at the desired location).
+	Verified bool `json:"verified"`
+}
 
 // BreakpointEventBody: Body of the BreakpointEvent event.
 type BreakpointEventBody struct {
@@ -84,15 +119,37 @@ type BreakpointEvent struct {
 	Body BreakpointEventBody `json:"body"`
 	//
 	Event BreakpointEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type BreakpointEventType `json:"type"`
 }
 
 // BreakpointLocation: Properties of a breakpoint location returned from the `breakpointLocations` request.
-type BreakpointLocation struct{}
+type BreakpointLocation struct {
+	// The start position of a breakpoint location. Position is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column *int64 `json:"column,omitempty"`
+	// The end position of a breakpoint location (if the location covers a range). Position is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// The end line of breakpoint location if the location covers a range.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// Start line of breakpoint location.
+	Line int64 `json:"line"`
+}
 
 // BreakpointLocationsArguments: Arguments for `breakpointLocations` request.
-type BreakpointLocationsArguments struct{}
+type BreakpointLocationsArguments struct {
+	// Start position within `line` to search possible breakpoint locations in. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based. If no column is given, the first position in the start line is assumed.
+	Column *int64 `json:"column,omitempty"`
+	// End position within `endLine` to search possible breakpoint locations in. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based. If no end column is given, the last position in the end line is assumed.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// End line of range to search possible breakpoint locations in. If no end line is given, then the end line is assumed to be the start line.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// Start line of range to search possible breakpoint locations in. If only the line is specified, the request returns all possible locations in that line.
+	Line int64 `json:"line"`
+	// The source location of the breakpoints; either `source.path` or `source.sourceReference` must be specified.
+	Source Source `json:"source"`
+}
 
 // BreakpointLocationsRequestCommand enumerates the DAP values for the "command" property.
 type BreakpointLocationsRequestCommand string
@@ -111,11 +168,19 @@ const (
 // BreakpointLocationsRequest: BreakpointLocationsRequest is a DAP BreakpointLocationsRequest message.
 type BreakpointLocationsRequest struct {
 	// Arguments must be passed to form a valid request. Debug adapters may reject requests that lack arguments with an error. These `arguments` are marked as optional for historical reasons.
-	Arguments BreakpointLocationsArguments `json:"arguments,omitempty"`
+	Arguments *BreakpointLocationsArguments `json:"arguments,omitempty"`
 	//
 	Command BreakpointLocationsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type BreakpointLocationsRequestType `json:"type"`
+}
+
+// BreakpointLocationsResponseBody: Body of the BreakpointLocationsResponse response.
+type BreakpointLocationsResponseBody struct {
+	// Sorted set of possible breakpoint locations.
+	Breakpoints []BreakpointLocation `json:"breakpoints"`
 }
 
 // BreakpointLocationsResponseType enumerates the DAP values for the "type" property.
@@ -128,13 +193,15 @@ const (
 // BreakpointLocationsResponse: BreakpointLocationsResponse is a DAP BreakpointLocationsResponse message.
 type BreakpointLocationsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body BreakpointLocationsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -142,13 +209,27 @@ type BreakpointLocationsResponse struct {
 }
 
 // BreakpointMode: A `BreakpointMode` is provided as a option when setting breakpoints on sources or instructions.
-type BreakpointMode struct{}
+type BreakpointMode struct {
+	// Describes one or more type of breakpoint this mode applies to.
+	AppliesTo []BreakpointModeApplicability `json:"appliesTo"`
+	// A help text providing additional information about the breakpoint mode. This string is typically shown as a hover and can be translated.
+	Description string `json:"description,omitempty"`
+	// The name of the breakpoint mode. This is shown in the UI.
+	Label string `json:"label"`
+	// The internal ID of the mode. This value is passed to the `setBreakpoints` request.
+	Mode string `json:"mode"`
+}
 
 // BreakpointModeApplicability: Describes one or more type of breakpoint a `BreakpointMode` applies to. This is a non-exhaustive enumeration and may expand as future breakpoint types are added.
 type BreakpointModeApplicability struct{}
 
 // CancelArguments: Arguments for `cancel` request.
-type CancelArguments struct{}
+type CancelArguments struct {
+	// The ID (attribute `progressId`) of the progress to cancel. If missing no progress is cancelled. Both a `requestId` and a `progressId` can be specified in one request.
+	ProgressId string `json:"progressId,omitempty"`
+	// The ID (attribute `seq`) of the request to cancel. If missing no request is cancelled. Both a `requestId` and a `progressId` can be specified in one request.
+	RequestId *int32 `json:"requestId,omitempty"`
+}
 
 // CancelRequestCommand enumerates the DAP values for the "command" property.
 type CancelRequestCommand string
@@ -167,9 +248,11 @@ const (
 // CancelRequest: CancelRequest is a DAP CancelRequest message.
 type CancelRequest struct {
 	// Arguments must be passed to form a valid request. Debug adapters may reject requests that lack arguments with an error. These `arguments` are marked as optional for historical reasons.
-	Arguments CancelArguments `json:"arguments,omitempty"`
+	Arguments *CancelArguments `json:"arguments,omitempty"`
 	//
 	Command CancelRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type CancelRequestType `json:"type"`
 }
@@ -191,6 +274,8 @@ type CancelResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -198,7 +283,92 @@ type CancelResponse struct {
 }
 
 // Capabilities: Information about the capabilities of a debug adapter.
-type Capabilities struct{}
+type Capabilities struct {
+	// The set of additional module information exposed by the debug adapter.
+	AdditionalModuleColumns []ColumnDescriptor `json:"additionalModuleColumns,omitempty"`
+	// Modes of breakpoints supported by the debug adapter, such as 'hardware' or 'software'. If present, the client may allow the user to select a mode and include it in its `setBreakpoints` request. Clients may present the first applicable mode in this array as the 'default' mode in gestures that set breakpoints.
+	BreakpointModes []BreakpointMode `json:"breakpointModes,omitempty"`
+	// The set of characters that should automatically trigger a completion request in a REPL. If not specified, the client should assume the `.` character. The client may trigger additional completion requests on characters such as ones that make up common identifiers, or as otherwise requested by a user.
+	CompletionTriggerCharacters []string `json:"completionTriggerCharacters,omitempty"`
+	// Available exception filter options for the `setExceptionBreakpoints` request.
+	ExceptionBreakpointFilters []ExceptionBreakpointsFilter `json:"exceptionBreakpointFilters,omitempty"`
+	// The debug adapter supports the `suspendDebuggee` attribute on the `disconnect` request.
+	SupportSuspendDebuggee *bool `json:"supportSuspendDebuggee,omitempty"`
+	// The debug adapter supports the `terminateDebuggee` attribute on the `disconnect` request.
+	SupportTerminateDebuggee *bool `json:"supportTerminateDebuggee,omitempty"`
+	// Checksum algorithms supported by the debug adapter.
+	SupportedChecksumAlgorithms []ChecksumAlgorithm `json:"supportedChecksumAlgorithms,omitempty"`
+	// The debug adapter supports ANSI escape sequences in styling of `OutputEvent.output` and `Variable.value` fields.
+	SupportsANSIStyling *bool `json:"supportsANSIStyling,omitempty"`
+	// The debug adapter supports the `breakpointLocations` request.
+	SupportsBreakpointLocationsRequest *bool `json:"supportsBreakpointLocationsRequest,omitempty"`
+	// The debug adapter supports the `cancel` request.
+	SupportsCancelRequest *bool `json:"supportsCancelRequest,omitempty"`
+	// The debug adapter supports the `clipboard` context value in the `evaluate` request.
+	SupportsClipboardContext *bool `json:"supportsClipboardContext,omitempty"`
+	// The debug adapter supports the `completions` request.
+	SupportsCompletionsRequest *bool `json:"supportsCompletionsRequest,omitempty"`
+	// The debug adapter supports conditional breakpoints.
+	SupportsConditionalBreakpoints *bool `json:"supportsConditionalBreakpoints,omitempty"`
+	// The debug adapter supports the `configurationDone` request.
+	SupportsConfigurationDoneRequest *bool `json:"supportsConfigurationDoneRequest,omitempty"`
+	// The debug adapter supports the `asAddress` and `bytes` fields in the `dataBreakpointInfo` request.
+	SupportsDataBreakpointBytes *bool `json:"supportsDataBreakpointBytes,omitempty"`
+	// The debug adapter supports data breakpoints.
+	SupportsDataBreakpoints *bool `json:"supportsDataBreakpoints,omitempty"`
+	// The debug adapter supports the delayed loading of parts of the stack, which requires that both the `startFrame` and `levels` arguments and the `totalFrames` result of the `stackTrace` request are supported.
+	SupportsDelayedStackTraceLoading *bool `json:"supportsDelayedStackTraceLoading,omitempty"`
+	// The debug adapter supports the `disassemble` request.
+	SupportsDisassembleRequest *bool `json:"supportsDisassembleRequest,omitempty"`
+	// The debug adapter supports a (side effect free) `evaluate` request for data hovers.
+	SupportsEvaluateForHovers *bool `json:"supportsEvaluateForHovers,omitempty"`
+	// The debug adapter supports `filterOptions` as an argument on the `setExceptionBreakpoints` request.
+	SupportsExceptionFilterOptions *bool `json:"supportsExceptionFilterOptions,omitempty"`
+	// The debug adapter supports the `exceptionInfo` request.
+	SupportsExceptionInfoRequest *bool `json:"supportsExceptionInfoRequest,omitempty"`
+	// The debug adapter supports `exceptionOptions` on the `setExceptionBreakpoints` request.
+	SupportsExceptionOptions *bool `json:"supportsExceptionOptions,omitempty"`
+	// The debug adapter supports function breakpoints.
+	SupportsFunctionBreakpoints *bool `json:"supportsFunctionBreakpoints,omitempty"`
+	// The debug adapter supports the `gotoTargets` request.
+	SupportsGotoTargetsRequest *bool `json:"supportsGotoTargetsRequest,omitempty"`
+	// The debug adapter supports breakpoints that break execution after a specified number of hits.
+	SupportsHitConditionalBreakpoints *bool `json:"supportsHitConditionalBreakpoints,omitempty"`
+	// The debug adapter supports adding breakpoints based on instruction references.
+	SupportsInstructionBreakpoints *bool `json:"supportsInstructionBreakpoints,omitempty"`
+	// The debug adapter supports the `loadedSources` request.
+	SupportsLoadedSourcesRequest *bool `json:"supportsLoadedSourcesRequest,omitempty"`
+	// The debug adapter supports log points by interpreting the `logMessage` attribute of the `SourceBreakpoint`.
+	SupportsLogPoints *bool `json:"supportsLogPoints,omitempty"`
+	// The debug adapter supports the `modules` request.
+	SupportsModulesRequest *bool `json:"supportsModulesRequest,omitempty"`
+	// The debug adapter supports the `readMemory` request.
+	SupportsReadMemoryRequest *bool `json:"supportsReadMemoryRequest,omitempty"`
+	// The debug adapter supports restarting a frame.
+	SupportsRestartFrame *bool `json:"supportsRestartFrame,omitempty"`
+	// The debug adapter supports the `restart` request. In this case a client should not implement `restart` by terminating and relaunching the adapter but by calling the `restart` request.
+	SupportsRestartRequest *bool `json:"supportsRestartRequest,omitempty"`
+	// The debug adapter supports the `setExpression` request.
+	SupportsSetExpression *bool `json:"supportsSetExpression,omitempty"`
+	// The debug adapter supports setting a variable to a value.
+	SupportsSetVariable *bool `json:"supportsSetVariable,omitempty"`
+	// The debug adapter supports the `singleThread` property on the execution requests (`continue`, `next`, `stepIn`, `stepOut`, `reverseContinue`, `stepBack`).
+	SupportsSingleThreadExecutionRequests *bool `json:"supportsSingleThreadExecutionRequests,omitempty"`
+	// The debug adapter supports stepping back via the `stepBack` and `reverseContinue` requests.
+	SupportsStepBack *bool `json:"supportsStepBack,omitempty"`
+	// The debug adapter supports the `stepInTargets` request.
+	SupportsStepInTargetsRequest *bool `json:"supportsStepInTargetsRequest,omitempty"`
+	// The debug adapter supports stepping granularities (argument `granularity`) for the stepping requests.
+	SupportsSteppingGranularity *bool `json:"supportsSteppingGranularity,omitempty"`
+	// The debug adapter supports the `terminate` request.
+	SupportsTerminateRequest *bool `json:"supportsTerminateRequest,omitempty"`
+	// The debug adapter supports the `terminateThreads` request.
+	SupportsTerminateThreadsRequest *bool `json:"supportsTerminateThreadsRequest,omitempty"`
+	// The debug adapter supports a `format` attribute on the `stackTrace`, `variables`, and `evaluate` requests.
+	SupportsValueFormattingOptions *bool `json:"supportsValueFormattingOptions,omitempty"`
+	// The debug adapter supports the `writeMemory` request.
+	SupportsWriteMemoryRequest *bool `json:"supportsWriteMemoryRequest,omitempty"`
+}
 
 // CapabilitiesEventBody: Body of the CapabilitiesEvent event.
 type CapabilitiesEventBody struct {
@@ -226,12 +396,19 @@ type CapabilitiesEvent struct {
 	Body CapabilitiesEventBody `json:"body"`
 	//
 	Event CapabilitiesEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type CapabilitiesEventType `json:"type"`
 }
 
 // Checksum: The checksum of an item calculated by the specified algorithm.
-type Checksum struct{}
+type Checksum struct {
+	// The algorithm used to calculate this checksum.
+	Algorithm ChecksumAlgorithm `json:"algorithm"`
+	// Value of the checksum, encoded as a hexadecimal value.
+	Checksum string `json:"checksum"`
+}
 
 // ChecksumAlgorithm: Names of checksum algorithms that may be supported by a debug adapter.
 type ChecksumAlgorithm string
@@ -243,11 +420,51 @@ const (
 	ChecksumAlgorithmTimestamp ChecksumAlgorithm = "timestamp"
 )
 
+// ColumnDescriptorType enumerates the DAP values for the "type" property.
+type ColumnDescriptorType string
+
+const (
+	ColumnDescriptorTypeString           ColumnDescriptorType = "string"
+	ColumnDescriptorTypeNumber           ColumnDescriptorType = "number"
+	ColumnDescriptorTypeBoolean          ColumnDescriptorType = "boolean"
+	ColumnDescriptorTypeUnixTimestampUTC ColumnDescriptorType = "unixTimestampUTC"
+)
+
 // ColumnDescriptor: A `ColumnDescriptor` specifies what module attribute to show in a column of the modules view, how to format it, and what the column's label should be. It is only used if the underlying UI actually supports this level of customization.
-type ColumnDescriptor struct{}
+type ColumnDescriptor struct {
+	// Name of the attribute rendered in this column.
+	AttributeName string `json:"attributeName"`
+	// Format to use for the rendered values in this column. TBD how the format strings looks like.
+	Format string `json:"format,omitempty"`
+	// Header UI label of column.
+	Label string `json:"label"`
+	// Datatype of values in this column. Defaults to `string` if not specified.
+	Type ColumnDescriptorType `json:"type,omitempty"`
+	// Width of this column in characters (hint only).
+	Width *int64 `json:"width,omitempty"`
+}
 
 // CompletionItem: `CompletionItems` are the suggestions returned from the `completions` request.
-type CompletionItem struct{}
+type CompletionItem struct {
+	// A human-readable string with additional information about this item, like type or symbol information.
+	Detail string `json:"detail,omitempty"`
+	// The label of this completion item. By default this is also the text that is inserted when selecting this completion.
+	Label string `json:"label"`
+	// Length determines how many characters are overwritten by the completion text and it is measured in UTF-16 code units. If missing the value 0 is assumed which results in the completion text being inserted.
+	Length *int64 `json:"length,omitempty"`
+	// Determines the length of the new selection after the text has been inserted (or replaced) and it is measured in UTF-16 code units. The selection can not extend beyond the bounds of the completion text. If omitted the length is assumed to be 0.
+	SelectionLength *int64 `json:"selectionLength,omitempty"`
+	// Determines the start of the new selection after the text has been inserted (or replaced). `selectionStart` is measured in UTF-16 code units and must be in the range 0 and length of the completion text. If omitted the selection starts at the end of the completion text.
+	SelectionStart *int64 `json:"selectionStart,omitempty"`
+	// A string that should be used when comparing this item with other items. If not returned or an empty string, the `label` is used instead.
+	SortText string `json:"sortText,omitempty"`
+	// Start position (within the `text` attribute of the `completions` request) where the completion text is added. The position is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based. If the start position is omitted the text is added at the location specified by the `column` attribute of the `completions` request.
+	Start *int64 `json:"start,omitempty"`
+	// If text is returned and not an empty string, then it is inserted instead of the label.
+	Text string `json:"text,omitempty"`
+	// The item's type. Typically the client uses this information to render the item in the UI with an icon.
+	Type *CompletionItemType `json:"type,omitempty"`
+}
 
 // CompletionItemType: Some predefined types for the CompletionItem. Please note that not all clients have specific icons for all of them.
 type CompletionItemType string
@@ -275,7 +492,16 @@ const (
 )
 
 // CompletionsArguments: Arguments for `completions` request.
-type CompletionsArguments struct{}
+type CompletionsArguments struct {
+	// The position within `text` for which to determine the completion proposals. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column int64 `json:"column"`
+	// Returns completions in the scope of this stack frame. If not specified, the completions are returned for the global scope.
+	FrameId *int32 `json:"frameId,omitempty"`
+	// A line for which to determine the completion proposals. If missing the first line of the text is assumed.
+	Line *int64 `json:"line,omitempty"`
+	// One or more source lines. Typically this is the text users have typed into the debug console before they asked for completion.
+	Text string `json:"text"`
+}
 
 // CompletionsRequestCommand enumerates the DAP values for the "command" property.
 type CompletionsRequestCommand string
@@ -297,8 +523,16 @@ type CompletionsRequest struct {
 	Arguments CompletionsArguments `json:"arguments"`
 	//
 	Command CompletionsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type CompletionsRequestType `json:"type"`
+}
+
+// CompletionsResponseBody: Body of the CompletionsResponse response.
+type CompletionsResponseBody struct {
+	// The possible completions for .
+	Targets []CompletionItem `json:"targets"`
 }
 
 // CompletionsResponseType enumerates the DAP values for the "type" property.
@@ -311,13 +545,15 @@ const (
 // CompletionsResponse: CompletionsResponse is a DAP CompletionsResponse message.
 type CompletionsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body CompletionsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -344,9 +580,11 @@ const (
 // ConfigurationDoneRequest: ConfigurationDoneRequest is a DAP ConfigurationDoneRequest message.
 type ConfigurationDoneRequest struct {
 	//
-	Arguments ConfigurationDoneArguments `json:"arguments,omitempty"`
+	Arguments *ConfigurationDoneArguments `json:"arguments,omitempty"`
 	//
 	Command ConfigurationDoneRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ConfigurationDoneRequestType `json:"type"`
 }
@@ -368,6 +606,8 @@ type ConfigurationDoneResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -375,7 +615,12 @@ type ConfigurationDoneResponse struct {
 }
 
 // ContinueArguments: Arguments for `continue` request.
-type ContinueArguments struct{}
+type ContinueArguments struct {
+	// If this flag is true, execution is resumed only for the thread with given `threadId`.
+	SingleThread *bool `json:"singleThread,omitempty"`
+	// Specifies the active thread. If the debug adapter supports single thread execution (see `supportsSingleThreadExecutionRequests`) and the argument `singleThread` is true, only the thread with this ID is resumed.
+	ThreadId int32 `json:"threadId"`
+}
 
 // ContinueRequestCommand enumerates the DAP values for the "command" property.
 type ContinueRequestCommand string
@@ -397,8 +642,16 @@ type ContinueRequest struct {
 	Arguments ContinueArguments `json:"arguments"`
 	//
 	Command ContinueRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ContinueRequestType `json:"type"`
+}
+
+// ContinueResponseBody: Body of the ContinueResponse response.
+type ContinueResponseBody struct {
+	// If omitted or set to `true`, this response signals to the client that all threads have been resumed. The value `false` indicates that not all threads were resumed.
+	AllThreadsContinued *bool `json:"allThreadsContinued,omitempty"`
 }
 
 // ContinueResponseType enumerates the DAP values for the "type" property.
@@ -411,13 +664,15 @@ const (
 // ContinueResponse: ContinueResponse is a DAP ContinueResponse message.
 type ContinueResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body ContinueResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -427,7 +682,7 @@ type ContinueResponse struct {
 // ContinuedEventBody: Body of the ContinuedEvent event.
 type ContinuedEventBody struct {
 	// If omitted or set to `true`, this event signals to the client that all threads have been resumed. The value `false` indicates that not all threads were resumed.
-	AllThreadsContinued bool `json:"allThreadsContinued,omitempty"`
+	AllThreadsContinued *bool `json:"allThreadsContinued,omitempty"`
 	// The thread which was continued.
 	ThreadId int32 `json:"threadId"`
 }
@@ -452,12 +707,23 @@ type ContinuedEvent struct {
 	Body ContinuedEventBody `json:"body"`
 	//
 	Event ContinuedEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ContinuedEventType `json:"type"`
 }
 
 // DataBreakpoint: Properties of a data breakpoint passed to the `setDataBreakpoints` request.
-type DataBreakpoint struct{}
+type DataBreakpoint struct {
+	// The access type of the data.
+	AccessType *DataBreakpointAccessType `json:"accessType,omitempty"`
+	// An expression for conditional breakpoints.
+	Condition string `json:"condition,omitempty"`
+	// An id representing the data. This id is returned from the `dataBreakpointInfo` request.
+	DataId string `json:"dataId"`
+	// An expression that controls how many hits of the breakpoint are ignored. The debug adapter is expected to interpret the expression as needed.
+	HitCondition string `json:"hitCondition,omitempty"`
+}
 
 // DataBreakpointAccessType: This enumeration defines all possible access types for data breakpoints.
 type DataBreakpointAccessType string
@@ -469,7 +735,20 @@ const (
 )
 
 // DataBreakpointInfoArguments: Arguments for `dataBreakpointInfo` request.
-type DataBreakpointInfoArguments struct{}
+type DataBreakpointInfoArguments struct {
+	// If `true`, the `name` is a memory address and the debugger should interpret it as a decimal value, or hex value if it is prefixed with `0x`. Clients may set this property only if the `supportsDataBreakpointBytes` capability is true.
+	AsAddress *bool `json:"asAddress,omitempty"`
+	// If specified, a debug adapter should return information for the range of memory extending `bytes` number of bytes from the address or variable specified by `name`. Breakpoints set using the resulting data ID should pause on data access anywhere within that range. Clients may set this property only if the `supportsDataBreakpointBytes` capability is true.
+	Bytes *int64 `json:"bytes,omitempty"`
+	// When `name` is an expression, evaluate it in the scope of this stack frame. If not specified, the expression is evaluated in the global scope. When `variablesReference` is specified, this property has no effect.
+	FrameId *int32 `json:"frameId,omitempty"`
+	// The mode of the desired breakpoint. If defined, this must be one of the `breakpointModes` the debug adapter advertised in its `Capabilities`.
+	Mode string `json:"mode,omitempty"`
+	// The name of the variable's child to obtain data breakpoint information for. If `variablesReference` isn't specified, this can be an expression, or an address if `asAddress` is also true.
+	Name string `json:"name"`
+	// Reference to the variable container if the data breakpoint is requested for a child of the container. The `variablesReference` must have been obtained in the current suspended state. See 'Lifetime of Object References' in the Overview section for details.
+	VariablesReference *int32 `json:"variablesReference,omitempty"`
+}
 
 // DataBreakpointInfoRequestCommand enumerates the DAP values for the "command" property.
 type DataBreakpointInfoRequestCommand string
@@ -491,8 +770,22 @@ type DataBreakpointInfoRequest struct {
 	Arguments DataBreakpointInfoArguments `json:"arguments"`
 	//
 	Command DataBreakpointInfoRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type DataBreakpointInfoRequestType `json:"type"`
+}
+
+// DataBreakpointInfoResponseBody: Body of the DataBreakpointInfoResponse response.
+type DataBreakpointInfoResponseBody struct {
+	// Attribute lists the available access types for a potential data breakpoint. A UI client could surface this information.
+	AccessTypes []DataBreakpointAccessType `json:"accessTypes,omitempty"`
+	// Attribute indicates that a potential data breakpoint could be persisted across sessions.
+	CanPersist *bool `json:"canPersist,omitempty"`
+	// An identifier for the data on which a data breakpoint can be registered with the `setDataBreakpoints` request or null if no data breakpoint is available. If a `variablesReference` or `frameId` is passed, the `dataId` is valid in the current suspended state, otherwise it's valid indefinitely. See 'Lifetime of Object References' in the Overview section for details. Breakpoints set using the `dataId` in the `setDataBreakpoints` request may outlive the lifetime of the associated `dataId`.
+	DataId any `json:"dataId"`
+	// UI string that describes on what data the breakpoint is set on or why a data breakpoint is not available.
+	Description string `json:"description"`
 }
 
 // DataBreakpointInfoResponseType enumerates the DAP values for the "type" property.
@@ -505,13 +798,15 @@ const (
 // DataBreakpointInfoResponse: DataBreakpointInfoResponse is a DAP DataBreakpointInfoResponse message.
 type DataBreakpointInfoResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body DataBreakpointInfoResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -519,7 +814,18 @@ type DataBreakpointInfoResponse struct {
 }
 
 // DisassembleArguments: Arguments for `disassemble` request.
-type DisassembleArguments struct{}
+type DisassembleArguments struct {
+	// Number of instructions to disassemble starting at the specified location and offset. An adapter must return exactly this number of instructions - any unavailable instructions should be replaced with an implementation-defined 'invalid instruction' value.
+	InstructionCount int64 `json:"instructionCount"`
+	// Offset (in instructions) to be applied after the byte offset (if any) before disassembling. Can be negative.
+	InstructionOffset *int64 `json:"instructionOffset,omitempty"`
+	// Memory reference to the base location containing the instructions to disassemble.
+	MemoryReference string `json:"memoryReference"`
+	// Offset (in bytes) to be applied to the reference location before disassembling. Can be negative.
+	Offset *int64 `json:"offset,omitempty"`
+	// If true, the adapter should attempt to resolve memory addresses and other values to symbolic names.
+	ResolveSymbols *bool `json:"resolveSymbols,omitempty"`
+}
 
 // DisassembleRequestCommand enumerates the DAP values for the "command" property.
 type DisassembleRequestCommand string
@@ -541,8 +847,16 @@ type DisassembleRequest struct {
 	Arguments DisassembleArguments `json:"arguments"`
 	//
 	Command DisassembleRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type DisassembleRequestType `json:"type"`
+}
+
+// DisassembleResponseBody: Body of the DisassembleResponse response.
+type DisassembleResponseBody struct {
+	// The list of disassembled instructions.
+	Instructions []DisassembledInstruction `json:"instructions"`
 }
 
 // DisassembleResponseType enumerates the DAP values for the "type" property.
@@ -555,24 +869,62 @@ const (
 // DisassembleResponse: DisassembleResponse is a DAP DisassembleResponse message.
 type DisassembleResponse struct {
 	//
-	Body map[string]any `json:"body,omitempty"`
+	Body *DisassembleResponseBody `json:"body,omitempty"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
 	Type DisassembleResponseType `json:"type"`
 }
 
+// DisassembledInstructionPresentationHint enumerates the DAP values for the "presentationHint" property.
+type DisassembledInstructionPresentationHint string
+
+const (
+	DisassembledInstructionPresentationHintNormal  DisassembledInstructionPresentationHint = "normal"
+	DisassembledInstructionPresentationHintInvalid DisassembledInstructionPresentationHint = "invalid"
+)
+
 // DisassembledInstruction: Represents a single disassembled instruction.
-type DisassembledInstruction struct{}
+type DisassembledInstruction struct {
+	// The address of the instruction. Treated as a hex value if prefixed with `0x`, or as a decimal value otherwise.
+	Address string `json:"address"`
+	// The column within the line that corresponds to this instruction, if any.
+	Column *int64 `json:"column,omitempty"`
+	// The end column of the range that corresponds to this instruction, if any.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// The end line of the range that corresponds to this instruction, if any.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// Text representing the instruction and its operands, in an implementation-defined format.
+	Instruction string `json:"instruction"`
+	// Raw bytes representing the instruction and its operands, in an implementation-defined format.
+	InstructionBytes string `json:"instructionBytes,omitempty"`
+	// The line within the source location that corresponds to this instruction, if any.
+	Line *int64 `json:"line,omitempty"`
+	// Source location that corresponds to this instruction, if any. Should always be set (if available) on the first instruction returned, but can be omitted afterwards if this instruction maps to the same source file as the previous instruction.
+	Location *Source `json:"location,omitempty"`
+	// A hint for how to present the instruction in the UI. A value of `invalid` may be used to indicate this instruction is 'filler' and cannot be reached by the program. For example, unreadable memory addresses may be presented is 'invalid.'
+	PresentationHint DisassembledInstructionPresentationHint `json:"presentationHint,omitempty"`
+	// Name of the symbol that corresponds with the location of this instruction, if any.
+	Symbol string `json:"symbol,omitempty"`
+}
 
 // DisconnectArguments: Arguments for `disconnect` request.
-type DisconnectArguments struct{}
+type DisconnectArguments struct {
+	// A value of true indicates that this `disconnect` request is part of a restart sequence.
+	Restart *bool `json:"restart,omitempty"`
+	// Indicates whether the debuggee should stay suspended when the debugger is disconnected. If unspecified, the debuggee should resume execution. The attribute is only honored by a debug adapter if the corresponding capability `supportSuspendDebuggee` is true.
+	SuspendDebuggee *bool `json:"suspendDebuggee,omitempty"`
+	// Indicates whether the debuggee should be terminated when the debugger is disconnected. If unspecified, the debug adapter is free to do whatever it thinks is best. The attribute is only honored by a debug adapter if the corresponding capability `supportTerminateDebuggee` is true.
+	TerminateDebuggee *bool `json:"terminateDebuggee,omitempty"`
+}
 
 // DisconnectRequestCommand enumerates the DAP values for the "command" property.
 type DisconnectRequestCommand string
@@ -591,9 +943,11 @@ const (
 // DisconnectRequest: DisconnectRequest is a DAP DisconnectRequest message.
 type DisconnectRequest struct {
 	//
-	Arguments DisconnectArguments `json:"arguments,omitempty"`
+	Arguments *DisconnectArguments `json:"arguments,omitempty"`
 	//
 	Command DisconnectRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type DisconnectRequestType `json:"type"`
 }
@@ -615,10 +969,18 @@ type DisconnectResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
 	Type DisconnectResponseType `json:"type"`
+}
+
+// ErrorResponseBody: Body of the ErrorResponse response.
+type ErrorResponseBody struct {
+	// A structured error message.
+	Error *Message `json:"error,omitempty"`
 }
 
 // ErrorResponseType enumerates the DAP values for the "type" property.
@@ -631,13 +993,15 @@ const (
 // ErrorResponse: ErrorResponse is a DAP ErrorResponse message.
 type ErrorResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body ErrorResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -645,7 +1009,22 @@ type ErrorResponse struct {
 }
 
 // EvaluateArguments: Arguments for `evaluate` request.
-type EvaluateArguments struct{}
+type EvaluateArguments struct {
+	// The contextual column where the expression should be evaluated. This may be provided if `line` is also provided. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column *int64 `json:"column,omitempty"`
+	// The context in which the evaluate request is used.
+	Context string `json:"context,omitempty"`
+	// The expression to evaluate.
+	Expression string `json:"expression"`
+	// Specifies details on how to format the result. The attribute is only honored by a debug adapter if the corresponding capability `supportsValueFormattingOptions` is true.
+	Format *ValueFormat `json:"format,omitempty"`
+	// Evaluate the expression in the scope of this stack frame. If not specified, the expression is evaluated in the global scope.
+	FrameId *int32 `json:"frameId,omitempty"`
+	// The contextual line where the expression should be evaluated. In the 'hover' context, this should be set to the start of the expression being hovered.
+	Line *int64 `json:"line,omitempty"`
+	// The contextual source in which the `line` is found. This must be provided if `line` is provided.
+	Source *Source `json:"source,omitempty"`
+}
 
 // EvaluateRequestCommand enumerates the DAP values for the "command" property.
 type EvaluateRequestCommand string
@@ -667,8 +1046,30 @@ type EvaluateRequest struct {
 	Arguments EvaluateArguments `json:"arguments"`
 	//
 	Command EvaluateRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type EvaluateRequestType `json:"type"`
+}
+
+// EvaluateResponseBody: Body of the EvaluateResponse response.
+type EvaluateResponseBody struct {
+	// The number of indexed child variables. The client can use this information to present the variables in a paged UI and fetch them in chunks. The value should be less than or equal to 2147483647 (2^31-1).
+	IndexedVariables *int32 `json:"indexedVariables,omitempty"`
+	// A memory reference to a location appropriate for this result. For pointer type eval results, this is generally a reference to the memory address contained in the pointer. This attribute may be returned by a debug adapter if corresponding capability `supportsMemoryReferences` is true.
+	MemoryReference string `json:"memoryReference,omitempty"`
+	// The number of named child variables. The client can use this information to present the variables in a paged UI and fetch them in chunks. The value should be less than or equal to 2147483647 (2^31-1).
+	NamedVariables *int32 `json:"namedVariables,omitempty"`
+	// Properties of an evaluate result that can be used to determine how to render the result in the UI.
+	PresentationHint *VariablePresentationHint `json:"presentationHint,omitempty"`
+	// The result of the evaluate request.
+	Result string `json:"result"`
+	// The type of the evaluate result. This attribute should only be returned by a debug adapter if the corresponding capability `supportsVariableType` is true.
+	Type string `json:"type,omitempty"`
+	// A reference that allows the client to request the location where the returned value is declared. For example, if a function pointer is returned, the adapter may be able to look up the function's location. This should be present only if the adapter is likely to be able to resolve the location. This reference shares the same lifetime as the `variablesReference`. See 'Lifetime of Object References' in the Overview section for details.
+	ValueLocationReference *int32 `json:"valueLocationReference,omitempty"`
+	// If `variablesReference` is > 0, the evaluate result is structured and its children can be retrieved by passing `variablesReference` to the `variables` request as long as execution remains suspended. See 'Lifetime of Object References' in the Overview section for details.
+	VariablesReference int32 `json:"variablesReference"`
 }
 
 // EvaluateResponseType enumerates the DAP values for the "type" property.
@@ -681,13 +1082,15 @@ const (
 // EvaluateResponse: EvaluateResponse is a DAP EvaluateResponse message.
 type EvaluateResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body EvaluateResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -705,16 +1108,52 @@ const (
 )
 
 // ExceptionBreakpointsFilter: An `ExceptionBreakpointsFilter` is shown in the UI as an filter option for configuring how exceptions are dealt with.
-type ExceptionBreakpointsFilter struct{}
+type ExceptionBreakpointsFilter struct {
+	// A help text providing information about the condition. This string is shown as the placeholder text for a text box and can be translated.
+	ConditionDescription string `json:"conditionDescription,omitempty"`
+	// Initial value of the filter option. If not specified a value false is assumed.
+	Default *bool `json:"default,omitempty"`
+	// A help text providing additional information about the exception filter. This string is typically shown as a hover and can be translated.
+	Description string `json:"description,omitempty"`
+	// The internal ID of the filter option. This value is passed to the `setExceptionBreakpoints` request.
+	Filter string `json:"filter"`
+	// The name of the filter option. This is shown in the UI.
+	Label string `json:"label"`
+	// Controls whether a condition can be specified for this filter option. If false or missing, a condition can not be set.
+	SupportsCondition *bool `json:"supportsCondition,omitempty"`
+}
 
 // ExceptionDetails: Detailed information about an exception that has occurred.
-type ExceptionDetails struct{}
+type ExceptionDetails struct {
+	// An expression that can be evaluated in the current scope to obtain the exception object.
+	EvaluateName string `json:"evaluateName,omitempty"`
+	// Fully-qualified type name of the exception object.
+	FullTypeName string `json:"fullTypeName,omitempty"`
+	// Details of the exception contained by this exception, if any.
+	InnerException []ExceptionDetails `json:"innerException,omitempty"`
+	// Message contained in the exception.
+	Message string `json:"message,omitempty"`
+	// Stack trace at the time the exception was thrown.
+	StackTrace string `json:"stackTrace,omitempty"`
+	// Short type name of the exception object.
+	TypeName string `json:"typeName,omitempty"`
+}
 
 // ExceptionFilterOptions: An `ExceptionFilterOptions` is used to specify an exception filter together with a condition for the `setExceptionBreakpoints` request.
-type ExceptionFilterOptions struct{}
+type ExceptionFilterOptions struct {
+	// An expression for conditional exceptions. The exception breaks into the debugger if the result of the condition is true.
+	Condition string `json:"condition,omitempty"`
+	// ID of an exception filter returned by the `exceptionBreakpointFilters` capability.
+	FilterId string `json:"filterId"`
+	// The mode of this exception breakpoint. If defined, this must be one of the `breakpointModes` the debug adapter advertised in its `Capabilities`.
+	Mode string `json:"mode,omitempty"`
+}
 
 // ExceptionInfoArguments: Arguments for `exceptionInfo` request.
-type ExceptionInfoArguments struct{}
+type ExceptionInfoArguments struct {
+	// Thread for which exception information should be retrieved.
+	ThreadId int32 `json:"threadId"`
+}
 
 // ExceptionInfoRequestCommand enumerates the DAP values for the "command" property.
 type ExceptionInfoRequestCommand string
@@ -736,8 +1175,22 @@ type ExceptionInfoRequest struct {
 	Arguments ExceptionInfoArguments `json:"arguments"`
 	//
 	Command ExceptionInfoRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ExceptionInfoRequestType `json:"type"`
+}
+
+// ExceptionInfoResponseBody: Body of the ExceptionInfoResponse response.
+type ExceptionInfoResponseBody struct {
+	// Mode that caused the exception notification to be raised.
+	BreakMode ExceptionBreakMode `json:"breakMode"`
+	// Descriptive text for the exception.
+	Description string `json:"description,omitempty"`
+	// Detailed information about the exception.
+	Details *ExceptionDetails `json:"details,omitempty"`
+	// ID of the exception that was thrown.
+	ExceptionId string `json:"exceptionId"`
 }
 
 // ExceptionInfoResponseType enumerates the DAP values for the "type" property.
@@ -750,13 +1203,15 @@ const (
 // ExceptionInfoResponse: ExceptionInfoResponse is a DAP ExceptionInfoResponse message.
 type ExceptionInfoResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body ExceptionInfoResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -764,10 +1219,20 @@ type ExceptionInfoResponse struct {
 }
 
 // ExceptionOptions: An `ExceptionOptions` assigns configuration options to a set of exceptions.
-type ExceptionOptions struct{}
+type ExceptionOptions struct {
+	// Condition when a thrown exception should result in a break.
+	BreakMode ExceptionBreakMode `json:"breakMode"`
+	// A path that selects a single or multiple exceptions in a tree. If `path` is missing, the whole tree is selected. By convention the first segment of the path is a category that is used to group exceptions in the UI.
+	Path []ExceptionPathSegment `json:"path,omitempty"`
+}
 
 // ExceptionPathSegment: An `ExceptionPathSegment` represents a segment in a path that is used to match leafs or nodes in a tree of exceptions. If a segment consists of more than one name, it matches the names provided if `negate` is false or missing, or it matches anything except the names provided if `negate` is true.
-type ExceptionPathSegment struct{}
+type ExceptionPathSegment struct {
+	// Depending on the value of `negate` the names that should match or not match.
+	Names []string `json:"names"`
+	// If false or missing this segment matches the names provided, otherwise it matches anything except the names provided.
+	Negate *bool `json:"negate,omitempty"`
+}
 
 // ExitedEventBody: Body of the ExitedEvent event.
 type ExitedEventBody struct {
@@ -795,15 +1260,29 @@ type ExitedEvent struct {
 	Body ExitedEventBody `json:"body"`
 	//
 	Event ExitedEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ExitedEventType `json:"type"`
 }
 
 // FunctionBreakpoint: Properties of a breakpoint passed to the `setFunctionBreakpoints` request.
-type FunctionBreakpoint struct{}
+type FunctionBreakpoint struct {
+	// An expression for conditional breakpoints. It is only honored by a debug adapter if the corresponding capability `supportsConditionalBreakpoints` is true.
+	Condition string `json:"condition,omitempty"`
+	// An expression that controls how many hits of the breakpoint are ignored. The debug adapter is expected to interpret the expression as needed. The attribute is only honored by a debug adapter if the corresponding capability `supportsHitConditionalBreakpoints` is true.
+	HitCondition string `json:"hitCondition,omitempty"`
+	// The name of the function.
+	Name string `json:"name"`
+}
 
 // GotoArguments: Arguments for `goto` request.
-type GotoArguments struct{}
+type GotoArguments struct {
+	// The location where the debuggee will continue to run.
+	TargetId int32 `json:"targetId"`
+	// Set the goto target for this thread.
+	ThreadId int32 `json:"threadId"`
+}
 
 // GotoRequestCommand enumerates the DAP values for the "command" property.
 type GotoRequestCommand string
@@ -825,6 +1304,8 @@ type GotoRequest struct {
 	Arguments GotoArguments `json:"arguments"`
 	//
 	Command GotoRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type GotoRequestType `json:"type"`
 }
@@ -846,6 +1327,8 @@ type GotoResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -853,10 +1336,32 @@ type GotoResponse struct {
 }
 
 // GotoTarget: A `GotoTarget` describes a code location that can be used as a target in the `goto` request. The possible goto targets can be determined via the `gotoTargets` request.
-type GotoTarget struct{}
+type GotoTarget struct {
+	// The column of the goto target.
+	Column *int64 `json:"column,omitempty"`
+	// The end column of the range covered by the goto target.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// The end line of the range covered by the goto target.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// Unique identifier for a goto target. This is used in the `goto` request.
+	ID int32 `json:"id"`
+	// A memory reference for the instruction pointer value represented by this target.
+	InstructionPointerReference string `json:"instructionPointerReference,omitempty"`
+	// The name of the goto target (shown in the UI).
+	Label string `json:"label"`
+	// The line of the goto target.
+	Line int64 `json:"line"`
+}
 
 // GotoTargetsArguments: Arguments for `gotoTargets` request.
-type GotoTargetsArguments struct{}
+type GotoTargetsArguments struct {
+	// The position within `line` for which the goto targets are determined. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column *int64 `json:"column,omitempty"`
+	// The line location for which the goto targets are determined.
+	Line int64 `json:"line"`
+	// The source location for which the goto targets are determined.
+	Source Source `json:"source"`
+}
 
 // GotoTargetsRequestCommand enumerates the DAP values for the "command" property.
 type GotoTargetsRequestCommand string
@@ -878,8 +1383,16 @@ type GotoTargetsRequest struct {
 	Arguments GotoTargetsArguments `json:"arguments"`
 	//
 	Command GotoTargetsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type GotoTargetsRequestType `json:"type"`
+}
+
+// GotoTargetsResponseBody: Body of the GotoTargetsResponse response.
+type GotoTargetsResponseBody struct {
+	// The possible goto targets of the specified location.
+	Targets []GotoTarget `json:"targets"`
 }
 
 // GotoTargetsResponseType enumerates the DAP values for the "type" property.
@@ -892,13 +1405,15 @@ const (
 // GotoTargetsResponse: GotoTargetsResponse is a DAP GotoTargetsResponse message.
 type GotoTargetsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body GotoTargetsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -925,12 +1440,49 @@ type InitializeRequest struct {
 	Arguments InitializeRequestArguments `json:"arguments"`
 	//
 	Command InitializeRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type InitializeRequestType `json:"type"`
 }
 
 // InitializeRequestArguments: Arguments for `initialize` request.
-type InitializeRequestArguments struct{}
+type InitializeRequestArguments struct {
+	// The ID of the debug adapter.
+	AdapterID string `json:"adapterID"`
+	// The ID of the client using this adapter.
+	ClientID string `json:"clientID,omitempty"`
+	// The human-readable name of the client using this adapter.
+	ClientName string `json:"clientName,omitempty"`
+	// If true all column numbers are 1-based (default).
+	ColumnsStartAt1 *bool `json:"columnsStartAt1,omitempty"`
+	// If true all line numbers are 1-based (default).
+	LinesStartAt1 *bool `json:"linesStartAt1,omitempty"`
+	// The ISO-639 locale of the client using this adapter, e.g. en-US or de-CH.
+	Locale string `json:"locale,omitempty"`
+	// Determines in what format paths are specified. The default is `path`, which is the native format.
+	PathFormat string `json:"pathFormat,omitempty"`
+	// The client will interpret ANSI escape sequences in the display of `OutputEvent.output` and `Variable.value` fields when `Capabilities.supportsANSIStyling` is also enabled.
+	SupportsANSIStyling *bool `json:"supportsANSIStyling,omitempty"`
+	// Client supports the `argsCanBeInterpretedByShell` attribute on the `runInTerminal` request.
+	SupportsArgsCanBeInterpretedByShell *bool `json:"supportsArgsCanBeInterpretedByShell,omitempty"`
+	// Client supports the `invalidated` event.
+	SupportsInvalidatedEvent *bool `json:"supportsInvalidatedEvent,omitempty"`
+	// Client supports the `memory` event.
+	SupportsMemoryEvent *bool `json:"supportsMemoryEvent,omitempty"`
+	// Client supports memory references.
+	SupportsMemoryReferences *bool `json:"supportsMemoryReferences,omitempty"`
+	// Client supports progress reporting.
+	SupportsProgressReporting *bool `json:"supportsProgressReporting,omitempty"`
+	// Client supports the `runInTerminal` request.
+	SupportsRunInTerminalRequest *bool `json:"supportsRunInTerminalRequest,omitempty"`
+	// Client supports the `startDebugging` request.
+	SupportsStartDebuggingRequest *bool `json:"supportsStartDebuggingRequest,omitempty"`
+	// Client supports the paging of variables.
+	SupportsVariablePaging *bool `json:"supportsVariablePaging,omitempty"`
+	// Client supports the `type` attribute for variables.
+	SupportsVariableType *bool `json:"supportsVariableType,omitempty"`
+}
 
 // InitializeResponseType enumerates the DAP values for the "type" property.
 type InitializeResponseType string
@@ -942,13 +1494,15 @@ const (
 // InitializeResponse: InitializeResponse is a DAP InitializeResponse message.
 type InitializeResponse struct {
 	// The capabilities of this debug adapter.
-	Body Capabilities `json:"body,omitempty"`
+	Body *Capabilities `json:"body,omitempty"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -975,12 +1529,25 @@ type InitializedEvent struct {
 	Body any `json:"body,omitempty"`
 	//
 	Event InitializedEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type InitializedEventType `json:"type"`
 }
 
 // InstructionBreakpoint: Properties of a breakpoint passed to the `setInstructionBreakpoints` request
-type InstructionBreakpoint struct{}
+type InstructionBreakpoint struct {
+	// An expression for conditional breakpoints. It is only honored by a debug adapter if the corresponding capability `supportsConditionalBreakpoints` is true.
+	Condition string `json:"condition,omitempty"`
+	// An expression that controls how many hits of the breakpoint are ignored. The debug adapter is expected to interpret the expression as needed. The attribute is only honored by a debug adapter if the corresponding capability `supportsHitConditionalBreakpoints` is true.
+	HitCondition string `json:"hitCondition,omitempty"`
+	// The instruction reference of the breakpoint. This should be a memory or instruction pointer reference from an `EvaluateResponse`, `Variable`, `StackFrame`, `GotoTarget`, or `Breakpoint`.
+	InstructionReference string `json:"instructionReference"`
+	// The mode of this breakpoint. If defined, this must be one of the `breakpointModes` the debug adapter advertised in its `Capabilities`.
+	Mode string `json:"mode,omitempty"`
+	// The offset from the instruction reference in bytes. This can be negative.
+	Offset *int64 `json:"offset,omitempty"`
+}
 
 // InvalidatedAreas: Logical areas that can be invalidated by the `invalidated` event.
 type InvalidatedAreas struct{}
@@ -990,9 +1557,9 @@ type InvalidatedEventBody struct {
 	// Set of logical areas that got invalidated. This property has a hint characteristic: a client can only be expected to make a 'best effort' in honoring the areas but there are no guarantees. If this property is missing, empty, or if values are not understood, the client should assume a single value `all`.
 	Areas []InvalidatedAreas `json:"areas,omitempty"`
 	// If specified, the client only needs to refetch data related to this stack frame (and the `threadId` is ignored).
-	StackFrameId int32 `json:"stackFrameId,omitempty"`
+	StackFrameId *int32 `json:"stackFrameId,omitempty"`
 	// If specified, the client only needs to refetch data related to this thread.
-	ThreadId int32 `json:"threadId,omitempty"`
+	ThreadId *int32 `json:"threadId,omitempty"`
 }
 
 // InvalidatedEventEvent enumerates the DAP values for the "event" property.
@@ -1015,6 +1582,8 @@ type InvalidatedEvent struct {
 	Body InvalidatedEventBody `json:"body"`
 	//
 	Event InvalidatedEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type InvalidatedEventType `json:"type"`
 }
@@ -1039,12 +1608,14 @@ type LaunchRequest struct {
 	Arguments LaunchRequestArguments `json:"arguments"`
 	//
 	Command LaunchRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type LaunchRequestType `json:"type"`
 }
 
 // LaunchRequestArguments: Arguments for `launch` request. Additional attributes are implementation specific.
-type LaunchRequestArguments struct{}
+type LaunchRequestArguments map[string]any
 
 // LaunchResponseType enumerates the DAP values for the "type" property.
 type LaunchResponseType string
@@ -1063,6 +1634,8 @@ type LaunchResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1106,6 +1679,8 @@ type LoadedSourceEvent struct {
 	Body LoadedSourceEventBody `json:"body"`
 	//
 	Event LoadedSourceEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type LoadedSourceEventType `json:"type"`
 }
@@ -1130,11 +1705,19 @@ const (
 // LoadedSourcesRequest: LoadedSourcesRequest is a DAP LoadedSourcesRequest message.
 type LoadedSourcesRequest struct {
 	//
-	Arguments LoadedSourcesArguments `json:"arguments,omitempty"`
+	Arguments *LoadedSourcesArguments `json:"arguments,omitempty"`
 	//
 	Command LoadedSourcesRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type LoadedSourcesRequestType `json:"type"`
+}
+
+// LoadedSourcesResponseBody: Body of the LoadedSourcesResponse response.
+type LoadedSourcesResponseBody struct {
+	// Set of loaded sources.
+	Sources []Source `json:"sources"`
 }
 
 // LoadedSourcesResponseType enumerates the DAP values for the "type" property.
@@ -1147,13 +1730,15 @@ const (
 // LoadedSourcesResponse: LoadedSourcesResponse is a DAP LoadedSourcesResponse message.
 type LoadedSourcesResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body LoadedSourcesResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1161,7 +1746,10 @@ type LoadedSourcesResponse struct {
 }
 
 // LocationsArguments: Arguments for `locations` request.
-type LocationsArguments struct{}
+type LocationsArguments struct {
+	// Location reference to resolve.
+	LocationReference int32 `json:"locationReference"`
+}
 
 // LocationsRequestCommand enumerates the DAP values for the "command" property.
 type LocationsRequestCommand string
@@ -1183,8 +1771,24 @@ type LocationsRequest struct {
 	Arguments LocationsArguments `json:"arguments"`
 	//
 	Command LocationsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type LocationsRequestType `json:"type"`
+}
+
+// LocationsResponseBody: Body of the LocationsResponse response.
+type LocationsResponseBody struct {
+	// Position of the location within the `line`. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based. If no column is given, the first position in the start line is assumed.
+	Column *int64 `json:"column,omitempty"`
+	// End position of the location within `endLine`, present if the location refers to a range. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// End line of the location, present if the location refers to a range. The client capability `linesStartAt1` determines whether it is 0- or 1-based.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// The line number of the location. The client capability `linesStartAt1` determines whether it is 0- or 1-based.
+	Line int64 `json:"line"`
+	// The source containing the location; either `source.path` or `source.sourceReference` must be specified.
+	Source Source `json:"source"`
 }
 
 // LocationsResponseType enumerates the DAP values for the "type" property.
@@ -1197,13 +1801,15 @@ const (
 // LocationsResponse: LocationsResponse is a DAP LocationsResponse message.
 type LocationsResponse struct {
 	//
-	Body map[string]any `json:"body,omitempty"`
+	Body *LocationsResponseBody `json:"body,omitempty"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1240,12 +1846,53 @@ type MemoryEvent struct {
 	Body MemoryEventBody `json:"body"`
 	//
 	Event MemoryEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type MemoryEventType `json:"type"`
 }
 
+// Message: A structured message object. Used to return errors from requests.
+type Message struct {
+	// A format string for the message. Embedded variables have the form `{name}`. If variable name starts with an underscore character, the variable does not contain user data (PII) and can be safely used for telemetry purposes.
+	Format string `json:"format"`
+	// Unique (within a debug adapter implementation) identifier for the message. The purpose of these error IDs is to help extension authors that have the requirement that every user visible error message needs a corresponding error number, so that users or customer support can find information about the specific error more easily.
+	ID int32 `json:"id"`
+	// If true send to telemetry.
+	SendTelemetry *bool `json:"sendTelemetry,omitempty"`
+	// If true show user.
+	ShowUser *bool `json:"showUser,omitempty"`
+	// A url where additional information about this message can be found.
+	URL string `json:"url,omitempty"`
+	// A label that is presented to the user as the UI for opening the url.
+	URLLabel string `json:"urlLabel,omitempty"`
+	// An object used as a dictionary for looking up the variables in the format string.
+	Variables map[string]any `json:"variables,omitempty"`
+}
+
 // Module: A Module object represents a row in the modules view. The `id` attribute identifies a module in the modules view and is used in a `module` event for identifying a module for adding, updating or deleting. The `name` attribute is used to minimally render the module in the UI. Additional attributes can be added to the module. They show up in the module view if they have a corresponding `ColumnDescriptor`. To avoid an unnecessary proliferation of additional attributes with similar semantics but different names, we recommend to re-use attributes from the 'recommended' list below first, and only introduce new attributes if nothing appropriate could be found.
-type Module struct{}
+type Module struct {
+	// Address range covered by this module.
+	AddressRange string `json:"addressRange,omitempty"`
+	// Module created or modified, encoded as a RFC 3339 timestamp.
+	DateTimeStamp string `json:"dateTimeStamp,omitempty"`
+	// Unique identifier for the module.
+	ID any `json:"id"`
+	// True if the module is optimized.
+	IsOptimized *bool `json:"isOptimized,omitempty"`
+	// True if the module is considered 'user code' by a debugger that supports 'Just My Code'.
+	IsUserCode *bool `json:"isUserCode,omitempty"`
+	// A name of the module.
+	Name string `json:"name"`
+	// Logical full path to the module. The exact definition is implementation defined, but usually this would be a full path to the on-disk file for the module.
+	Path string `json:"path,omitempty"`
+	// Logical full path to the symbol file. The exact definition is implementation defined.
+	SymbolFilePath string `json:"symbolFilePath,omitempty"`
+	// User-understandable description of if symbols were found for the module (ex: 'Symbols Loaded', 'Symbols not found', etc.)
+	SymbolStatus string `json:"symbolStatus,omitempty"`
+	// Version of Module.
+	Version string `json:"version,omitempty"`
+}
 
 // ModuleEventBodyReason enumerates the DAP values for the "reason" property.
 type ModuleEventBodyReason string
@@ -1284,12 +1931,19 @@ type ModuleEvent struct {
 	Body ModuleEventBody `json:"body"`
 	//
 	Event ModuleEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ModuleEventType `json:"type"`
 }
 
 // ModulesArguments: Arguments for `modules` request.
-type ModulesArguments struct{}
+type ModulesArguments struct {
+	// The number of modules to return. If `moduleCount` is not specified or 0, all modules are returned.
+	ModuleCount *int64 `json:"moduleCount,omitempty"`
+	// The index of the first module to return; if omitted modules start at 0.
+	StartModule *int32 `json:"startModule,omitempty"`
+}
 
 // ModulesRequestCommand enumerates the DAP values for the "command" property.
 type ModulesRequestCommand string
@@ -1311,8 +1965,18 @@ type ModulesRequest struct {
 	Arguments ModulesArguments `json:"arguments"`
 	//
 	Command ModulesRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ModulesRequestType `json:"type"`
+}
+
+// ModulesResponseBody: Body of the ModulesResponse response.
+type ModulesResponseBody struct {
+	// All modules or range of modules.
+	Modules []Module `json:"modules"`
+	// The total number of modules available.
+	TotalModules *int64 `json:"totalModules,omitempty"`
 }
 
 // ModulesResponseType enumerates the DAP values for the "type" property.
@@ -1325,13 +1989,15 @@ const (
 // ModulesResponse: ModulesResponse is a DAP ModulesResponse message.
 type ModulesResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body ModulesResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1339,7 +2005,14 @@ type ModulesResponse struct {
 }
 
 // NextArguments: Arguments for `next` request.
-type NextArguments struct{}
+type NextArguments struct {
+	// Stepping granularity. If no granularity is specified, a granularity of `statement` is assumed.
+	Granularity *SteppingGranularity `json:"granularity,omitempty"`
+	// If this flag is true, all other suspended threads are not resumed.
+	SingleThread *bool `json:"singleThread,omitempty"`
+	// Specifies the thread for which to resume execution for one step (of the given granularity).
+	ThreadId int32 `json:"threadId"`
+}
 
 // NextRequestCommand enumerates the DAP values for the "command" property.
 type NextRequestCommand string
@@ -1361,6 +2034,8 @@ type NextRequest struct {
 	Arguments NextArguments `json:"arguments"`
 	//
 	Command NextRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type NextRequestType `json:"type"`
 }
@@ -1382,6 +2057,8 @@ type NextResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1402,21 +2079,21 @@ type OutputEventBody struct {
 	// The output category. If not specified or if the category is not understood by the client, `console` is assumed.
 	Category string `json:"category,omitempty"`
 	// The position in `line` where the output was produced. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
-	Column int64 `json:"column,omitempty"`
+	Column *int64 `json:"column,omitempty"`
 	// Additional data to report. For the `telemetry` category the data is sent to telemetry, for the other categories the data is shown in JSON format.
 	Data any `json:"data,omitempty"`
 	// Support for keeping an output log organized by grouping related messages.
 	Group OutputEventBodyGroup `json:"group,omitempty"`
 	// The source location's line where the output was produced.
-	Line int64 `json:"line,omitempty"`
+	Line *int64 `json:"line,omitempty"`
 	// A reference that allows the client to request the location where the new value is declared. For example, if the logged value is function pointer, the adapter may be able to look up the function's location. This should be present only if the adapter is likely to be able to resolve the location. This reference shares the same lifetime as the `variablesReference`. See 'Lifetime of Object References' in the Overview section for details.
-	LocationReference int32 `json:"locationReference,omitempty"`
+	LocationReference *int32 `json:"locationReference,omitempty"`
 	// The output to report. ANSI escape sequences may be used to influence text color and styling if `supportsANSIStyling` is present in both the adapter's `Capabilities` and the client's `InitializeRequestArguments`. A client may strip any unrecognized ANSI sequences. If the `supportsANSIStyling` capabilities are not both true, then the client should display the output literally.
 	Output string `json:"output"`
 	// The source location where the output was produced.
-	Source Source `json:"source,omitempty"`
+	Source *Source `json:"source,omitempty"`
 	// If an attribute `variablesReference` exists and its value is > 0, the output contains objects which can be retrieved by passing `variablesReference` to the `variables` request as long as execution remains suspended. See 'Lifetime of Object References' in the Overview section for details.
-	VariablesReference int32 `json:"variablesReference,omitempty"`
+	VariablesReference *int32 `json:"variablesReference,omitempty"`
 }
 
 // OutputEventEvent enumerates the DAP values for the "event" property.
@@ -1439,12 +2116,17 @@ type OutputEvent struct {
 	Body OutputEventBody `json:"body"`
 	//
 	Event OutputEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type OutputEventType `json:"type"`
 }
 
 // PauseArguments: Arguments for `pause` request.
-type PauseArguments struct{}
+type PauseArguments struct {
+	// Pause execution for this thread.
+	ThreadId int32 `json:"threadId"`
+}
 
 // PauseRequestCommand enumerates the DAP values for the "command" property.
 type PauseRequestCommand string
@@ -1466,6 +2148,8 @@ type PauseRequest struct {
 	Arguments PauseArguments `json:"arguments"`
 	//
 	Command PauseRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type PauseRequestType `json:"type"`
 }
@@ -1487,6 +2171,8 @@ type PauseResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1505,15 +2191,15 @@ const (
 // ProcessEventBody: Body of the ProcessEvent event.
 type ProcessEventBody struct {
 	// If true, the process is running on the same computer as the debug adapter.
-	IsLocalProcess bool `json:"isLocalProcess,omitempty"`
+	IsLocalProcess *bool `json:"isLocalProcess,omitempty"`
 	// The logical name of the process. This is usually the full path to process's executable file. Example: /home/example/myproj/program.js.
 	Name string `json:"name"`
 	// The size of a pointer or address for this process, in bits. This value may be used by clients when formatting addresses for display.
-	PointerSize int64 `json:"pointerSize,omitempty"`
+	PointerSize *int64 `json:"pointerSize,omitempty"`
 	// Describes how the debug engine started debugging this process.
 	StartMethod ProcessEventBodyStartMethod `json:"startMethod,omitempty"`
 	// The process ID of the debugged process, as assigned by the operating system. This property should be omitted for logical processes that do not map to operating system processes on the machine.
-	SystemProcessId int32 `json:"systemProcessId,omitempty"`
+	SystemProcessId *int32 `json:"systemProcessId,omitempty"`
 }
 
 // ProcessEventEvent enumerates the DAP values for the "event" property.
@@ -1536,6 +2222,8 @@ type ProcessEvent struct {
 	Body ProcessEventBody `json:"body"`
 	//
 	Event ProcessEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ProcessEventType `json:"type"`
 }
@@ -1568,6 +2256,8 @@ type ProgressEndEvent struct {
 	Body ProgressEndEventBody `json:"body"`
 	//
 	Event ProgressEndEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ProgressEndEventType `json:"type"`
 }
@@ -1575,15 +2265,15 @@ type ProgressEndEvent struct {
 // ProgressStartEventBody: Body of the ProgressStartEvent event.
 type ProgressStartEventBody struct {
 	// If true, the request that reports progress may be cancelled with a `cancel` request. So this property basically controls whether the client should use UX that supports cancellation. Clients that don't support cancellation are allowed to ignore the setting.
-	Cancellable bool `json:"cancellable,omitempty"`
+	Cancellable *bool `json:"cancellable,omitempty"`
 	// More detailed progress message.
 	Message string `json:"message,omitempty"`
 	// Progress percentage to display. If omitted no percentage is shown.
-	Percentage float64 `json:"percentage,omitempty"`
+	Percentage *float64 `json:"percentage,omitempty"`
 	// An ID that can be used in subsequent `progressUpdate` and `progressEnd` events to make them refer to the same progress reporting. IDs must be unique within a debug session.
 	ProgressId string `json:"progressId"`
 	// The request ID that this progress report is related to. If specified a debug adapter is expected to emit progress events for the long running request until the request has been either completed or cancelled. If the request ID is omitted, the progress report is assumed to be related to some general activity of the debug adapter.
-	RequestId int32 `json:"requestId,omitempty"`
+	RequestId *int32 `json:"requestId,omitempty"`
 	// Short title of the progress reporting. Shown in the UI to describe the long running operation.
 	Title string `json:"title"`
 }
@@ -1608,6 +2298,8 @@ type ProgressStartEvent struct {
 	Body ProgressStartEventBody `json:"body"`
 	//
 	Event ProgressStartEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ProgressStartEventType `json:"type"`
 }
@@ -1617,7 +2309,7 @@ type ProgressUpdateEventBody struct {
 	// More detailed progress message. If omitted, the previous message (if any) is used.
 	Message string `json:"message,omitempty"`
 	// Progress percentage to display. If omitted no percentage is shown.
-	Percentage float64 `json:"percentage,omitempty"`
+	Percentage *float64 `json:"percentage,omitempty"`
 	// The ID that was introduced in the initial `progressStart` event.
 	ProgressId string `json:"progressId"`
 }
@@ -1642,12 +2334,21 @@ type ProgressUpdateEvent struct {
 	Body ProgressUpdateEventBody `json:"body"`
 	//
 	Event ProgressUpdateEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ProgressUpdateEventType `json:"type"`
 }
 
 // ReadMemoryArguments: Arguments for `readMemory` request.
-type ReadMemoryArguments struct{}
+type ReadMemoryArguments struct {
+	// Number of bytes to read at the specified location and offset.
+	Count int64 `json:"count"`
+	// Memory reference to the base location from which data should be read.
+	MemoryReference string `json:"memoryReference"`
+	// Offset (in bytes) to be applied to the reference location before reading data. Can be negative.
+	Offset *int64 `json:"offset,omitempty"`
+}
 
 // ReadMemoryRequestCommand enumerates the DAP values for the "command" property.
 type ReadMemoryRequestCommand string
@@ -1669,8 +2370,20 @@ type ReadMemoryRequest struct {
 	Arguments ReadMemoryArguments `json:"arguments"`
 	//
 	Command ReadMemoryRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ReadMemoryRequestType `json:"type"`
+}
+
+// ReadMemoryResponseBody: Body of the ReadMemoryResponse response.
+type ReadMemoryResponseBody struct {
+	// The address of the first byte of data returned. Treated as a hex value if prefixed with `0x`, or as a decimal value otherwise.
+	Address string `json:"address"`
+	// The bytes read from memory, encoded using base64. If the decoded length of `data` is less than the requested `count` in the original `readMemory` request, and `unreadableBytes` is zero or omitted, then the client should assume it's reached the end of readable memory.
+	Data string `json:"data,omitempty"`
+	// The number of unreadable bytes encountered after the last successfully read byte. This can be used to determine the number of bytes that should be skipped before a subsequent `readMemory` request succeeds.
+	UnreadableBytes *int64 `json:"unreadableBytes,omitempty"`
 }
 
 // ReadMemoryResponseType enumerates the DAP values for the "type" property.
@@ -1683,13 +2396,15 @@ const (
 // ReadMemoryResponse: ReadMemoryResponse is a DAP ReadMemoryResponse message.
 type ReadMemoryResponse struct {
 	//
-	Body map[string]any `json:"body,omitempty"`
+	Body *ReadMemoryResponseBody `json:"body,omitempty"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1697,10 +2412,16 @@ type ReadMemoryResponse struct {
 }
 
 // RestartArguments: Arguments for `restart` request.
-type RestartArguments struct{}
+type RestartArguments struct {
+	// The latest version of the `launch` or `attach` configuration.
+	Arguments any `json:"arguments,omitempty"`
+}
 
 // RestartFrameArguments: Arguments for `restartFrame` request.
-type RestartFrameArguments struct{}
+type RestartFrameArguments struct {
+	// Restart the stack frame identified by `frameId`. The `frameId` must have been obtained in the current suspended state. See 'Lifetime of Object References' in the Overview section for details.
+	FrameId int32 `json:"frameId"`
+}
 
 // RestartFrameRequestCommand enumerates the DAP values for the "command" property.
 type RestartFrameRequestCommand string
@@ -1722,6 +2443,8 @@ type RestartFrameRequest struct {
 	Arguments RestartFrameArguments `json:"arguments"`
 	//
 	Command RestartFrameRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type RestartFrameRequestType `json:"type"`
 }
@@ -1743,6 +2466,8 @@ type RestartFrameResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1766,9 +2491,11 @@ const (
 // RestartRequest: RestartRequest is a DAP RestartRequest message.
 type RestartRequest struct {
 	//
-	Arguments RestartArguments `json:"arguments,omitempty"`
+	Arguments *RestartArguments `json:"arguments,omitempty"`
 	//
 	Command RestartRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type RestartRequestType `json:"type"`
 }
@@ -1790,6 +2517,8 @@ type RestartResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1797,7 +2526,12 @@ type RestartResponse struct {
 }
 
 // ReverseContinueArguments: Arguments for `reverseContinue` request.
-type ReverseContinueArguments struct{}
+type ReverseContinueArguments struct {
+	// If this flag is true, backward execution is resumed only for the thread with given `threadId`.
+	SingleThread *bool `json:"singleThread,omitempty"`
+	// Specifies the active thread. If the debug adapter supports single thread execution (see `supportsSingleThreadExecutionRequests`) and the `singleThread` argument is true, only the thread with this ID is resumed.
+	ThreadId int32 `json:"threadId"`
+}
 
 // ReverseContinueRequestCommand enumerates the DAP values for the "command" property.
 type ReverseContinueRequestCommand string
@@ -1819,6 +2553,8 @@ type ReverseContinueRequest struct {
 	Arguments ReverseContinueArguments `json:"arguments"`
 	//
 	Command ReverseContinueRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ReverseContinueRequestType `json:"type"`
 }
@@ -1840,6 +2576,8 @@ type ReverseContinueResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1866,12 +2604,43 @@ type RunInTerminalRequest struct {
 	Arguments RunInTerminalRequestArguments `json:"arguments"`
 	//
 	Command RunInTerminalRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type RunInTerminalRequestType `json:"type"`
 }
 
+// RunInTerminalRequestArgumentsKind enumerates the DAP values for the "kind" property.
+type RunInTerminalRequestArgumentsKind string
+
+const (
+	RunInTerminalRequestArgumentsKindIntegrated RunInTerminalRequestArgumentsKind = "integrated"
+	RunInTerminalRequestArgumentsKindExternal   RunInTerminalRequestArgumentsKind = "external"
+)
+
 // RunInTerminalRequestArguments: Arguments for `runInTerminal` request.
-type RunInTerminalRequestArguments struct{}
+type RunInTerminalRequestArguments struct {
+	// List of arguments. The first argument is the command to run.
+	Args []string `json:"args"`
+	// This property should only be set if the corresponding capability `supportsArgsCanBeInterpretedByShell` is true. If the client uses an intermediary shell to launch the application, then the client must not attempt to escape characters with special meanings for the shell. The user is fully responsible for escaping as needed and that arguments using special characters may not be portable across shells.
+	ArgsCanBeInterpretedByShell *bool `json:"argsCanBeInterpretedByShell,omitempty"`
+	// Working directory for the command. For non-empty, valid paths this typically results in execution of a change directory command. If `pathFormat` is set to `uri` in the `InitializeRequestArguments`, this must be a file URI.
+	Cwd string `json:"cwd"`
+	// Environment key-value pairs that are added to or removed from the default environment.
+	Env map[string]any `json:"env,omitempty"`
+	// What kind of terminal to launch. Defaults to `integrated` if not specified.
+	Kind RunInTerminalRequestArgumentsKind `json:"kind,omitempty"`
+	// Title of the terminal.
+	Title string `json:"title,omitempty"`
+}
+
+// RunInTerminalResponseBody: Body of the RunInTerminalResponse response.
+type RunInTerminalResponseBody struct {
+	// The process ID.
+	ProcessId *int32 `json:"processId,omitempty"`
+	// The process ID of the terminal shell.
+	ShellProcessId *int32 `json:"shellProcessId,omitempty"`
+}
 
 // RunInTerminalResponseType enumerates the DAP values for the "type" property.
 type RunInTerminalResponseType string
@@ -1883,13 +2652,15 @@ const (
 // RunInTerminalResponse: RunInTerminalResponse is a DAP RunInTerminalResponse message.
 type RunInTerminalResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body RunInTerminalResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1897,10 +2668,36 @@ type RunInTerminalResponse struct {
 }
 
 // Scope: A `Scope` is a named container for variables. Optionally a scope can map to a source or a range within a source.
-type Scope struct{}
+type Scope struct {
+	// Start position of the range covered by the scope. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column *int64 `json:"column,omitempty"`
+	// End position of the range covered by the scope. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// The end line of the range covered by this scope.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// If true, the number of variables in this scope is large or expensive to retrieve.
+	Expensive bool `json:"expensive"`
+	// The number of indexed variables in this scope. The client can use this information to present the variables in a paged UI and fetch them in chunks.
+	IndexedVariables *int32 `json:"indexedVariables,omitempty"`
+	// The start line of the range covered by this scope.
+	Line *int64 `json:"line,omitempty"`
+	// Name of the scope such as 'Arguments', 'Locals', or 'Registers'. This string is shown in the UI as is and can be translated.
+	Name string `json:"name"`
+	// The number of named variables in this scope. The client can use this information to present the variables in a paged UI and fetch them in chunks.
+	NamedVariables *int32 `json:"namedVariables,omitempty"`
+	// A hint for how to present this scope in the UI. If this attribute is missing, the scope is shown with a generic UI.
+	PresentationHint string `json:"presentationHint,omitempty"`
+	// The source for this scope.
+	Source *Source `json:"source,omitempty"`
+	// The variables of this scope can be retrieved by passing the value of `variablesReference` to the `variables` request as long as execution remains suspended. See 'Lifetime of Object References' in the Overview section for details.
+	VariablesReference int32 `json:"variablesReference"`
+}
 
 // ScopesArguments: Arguments for `scopes` request.
-type ScopesArguments struct{}
+type ScopesArguments struct {
+	// Retrieve the scopes for the stack frame identified by `frameId`. The `frameId` must have been obtained in the current suspended state. See 'Lifetime of Object References' in the Overview section for details.
+	FrameId int32 `json:"frameId"`
+}
 
 // ScopesRequestCommand enumerates the DAP values for the "command" property.
 type ScopesRequestCommand string
@@ -1922,8 +2719,16 @@ type ScopesRequest struct {
 	Arguments ScopesArguments `json:"arguments"`
 	//
 	Command ScopesRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ScopesRequestType `json:"type"`
+}
+
+// ScopesResponseBody: Body of the ScopesResponse response.
+type ScopesResponseBody struct {
+	// The scopes of the stack frame. If the array has length zero, there are no scopes available.
+	Scopes []Scope `json:"scopes"`
 }
 
 // ScopesResponseType enumerates the DAP values for the "type" property.
@@ -1936,13 +2741,15 @@ const (
 // ScopesResponse: ScopesResponse is a DAP ScopesResponse message.
 type ScopesResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body ScopesResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -1950,7 +2757,16 @@ type ScopesResponse struct {
 }
 
 // SetBreakpointsArguments: Arguments for `setBreakpoints` request.
-type SetBreakpointsArguments struct{}
+type SetBreakpointsArguments struct {
+	// The code locations of the breakpoints.
+	Breakpoints []SourceBreakpoint `json:"breakpoints,omitempty"`
+	// Deprecated: The code locations of the breakpoints.
+	Lines []int64 `json:"lines,omitempty"`
+	// The source location of the breakpoints; either `source.path` or `source.sourceReference` must be specified.
+	Source Source `json:"source"`
+	// A value of true indicates that the underlying source has been modified which results in new breakpoint locations.
+	SourceModified *bool `json:"sourceModified,omitempty"`
+}
 
 // SetBreakpointsRequestCommand enumerates the DAP values for the "command" property.
 type SetBreakpointsRequestCommand string
@@ -1972,8 +2788,16 @@ type SetBreakpointsRequest struct {
 	Arguments SetBreakpointsArguments `json:"arguments"`
 	//
 	Command SetBreakpointsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SetBreakpointsRequestType `json:"type"`
+}
+
+// SetBreakpointsResponseBody: Body of the SetBreakpointsResponse response.
+type SetBreakpointsResponseBody struct {
+	// Information about the breakpoints. The array elements are in the same order as the elements of the `breakpoints` (or the deprecated `lines`) array in the arguments.
+	Breakpoints []Breakpoint `json:"breakpoints"`
 }
 
 // SetBreakpointsResponseType enumerates the DAP values for the "type" property.
@@ -1986,13 +2810,15 @@ const (
 // SetBreakpointsResponse: SetBreakpointsResponse is a DAP SetBreakpointsResponse message.
 type SetBreakpointsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body SetBreakpointsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2000,7 +2826,10 @@ type SetBreakpointsResponse struct {
 }
 
 // SetDataBreakpointsArguments: Arguments for `setDataBreakpoints` request.
-type SetDataBreakpointsArguments struct{}
+type SetDataBreakpointsArguments struct {
+	// The contents of this array replaces all existing data breakpoints. An empty array clears all data breakpoints.
+	Breakpoints []DataBreakpoint `json:"breakpoints"`
+}
 
 // SetDataBreakpointsRequestCommand enumerates the DAP values for the "command" property.
 type SetDataBreakpointsRequestCommand string
@@ -2022,8 +2851,16 @@ type SetDataBreakpointsRequest struct {
 	Arguments SetDataBreakpointsArguments `json:"arguments"`
 	//
 	Command SetDataBreakpointsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SetDataBreakpointsRequestType `json:"type"`
+}
+
+// SetDataBreakpointsResponseBody: Body of the SetDataBreakpointsResponse response.
+type SetDataBreakpointsResponseBody struct {
+	// Information about the data breakpoints. The array elements correspond to the elements of the input argument `breakpoints` array.
+	Breakpoints []Breakpoint `json:"breakpoints"`
 }
 
 // SetDataBreakpointsResponseType enumerates the DAP values for the "type" property.
@@ -2036,13 +2873,15 @@ const (
 // SetDataBreakpointsResponse: SetDataBreakpointsResponse is a DAP SetDataBreakpointsResponse message.
 type SetDataBreakpointsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body SetDataBreakpointsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2050,7 +2889,14 @@ type SetDataBreakpointsResponse struct {
 }
 
 // SetExceptionBreakpointsArguments: Arguments for `setExceptionBreakpoints` request.
-type SetExceptionBreakpointsArguments struct{}
+type SetExceptionBreakpointsArguments struct {
+	// Configuration options for selected exceptions. The attribute is only honored by a debug adapter if the corresponding capability `supportsExceptionOptions` is true.
+	ExceptionOptions []ExceptionOptions `json:"exceptionOptions,omitempty"`
+	// Set of exception filters and their options. The set of all possible exception filters is defined by the `exceptionBreakpointFilters` capability. This attribute is only honored by a debug adapter if the corresponding capability `supportsExceptionFilterOptions` is true. The `filter` and `filterOptions` sets are additive.
+	FilterOptions []ExceptionFilterOptions `json:"filterOptions,omitempty"`
+	// Set of exception filters specified by their ID. The set of all possible exception filters is defined by the `exceptionBreakpointFilters` capability. The `filter` and `filterOptions` sets are additive.
+	Filters []string `json:"filters"`
+}
 
 // SetExceptionBreakpointsRequestCommand enumerates the DAP values for the "command" property.
 type SetExceptionBreakpointsRequestCommand string
@@ -2072,8 +2918,16 @@ type SetExceptionBreakpointsRequest struct {
 	Arguments SetExceptionBreakpointsArguments `json:"arguments"`
 	//
 	Command SetExceptionBreakpointsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SetExceptionBreakpointsRequestType `json:"type"`
+}
+
+// SetExceptionBreakpointsResponseBody: Body of the SetExceptionBreakpointsResponse response.
+type SetExceptionBreakpointsResponseBody struct {
+	// Information about the exception breakpoints or filters. The breakpoints returned are in the same order as the elements of the `filters`, `filterOptions`, `exceptionOptions` arrays in the arguments. If both `filters` and `filterOptions` are given, the returned array must start with `filters` information first, followed by `filterOptions` information.
+	Breakpoints []Breakpoint `json:"breakpoints,omitempty"`
 }
 
 // SetExceptionBreakpointsResponseType enumerates the DAP values for the "type" property.
@@ -2086,13 +2940,15 @@ const (
 // SetExceptionBreakpointsResponse: SetExceptionBreakpointsResponse is a DAP SetExceptionBreakpointsResponse message.
 type SetExceptionBreakpointsResponse struct {
 	//
-	Body map[string]any `json:"body,omitempty"`
+	Body *SetExceptionBreakpointsResponseBody `json:"body,omitempty"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2100,7 +2956,16 @@ type SetExceptionBreakpointsResponse struct {
 }
 
 // SetExpressionArguments: Arguments for `setExpression` request.
-type SetExpressionArguments struct{}
+type SetExpressionArguments struct {
+	// The l-value expression to assign to.
+	Expression string `json:"expression"`
+	// Specifies how the resulting value should be formatted.
+	Format *ValueFormat `json:"format,omitempty"`
+	// Evaluate the expressions in the scope of this stack frame. If not specified, the expressions are evaluated in the global scope.
+	FrameId *int32 `json:"frameId,omitempty"`
+	// The value expression to assign to the l-value expression.
+	Value string `json:"value"`
+}
 
 // SetExpressionRequestCommand enumerates the DAP values for the "command" property.
 type SetExpressionRequestCommand string
@@ -2122,8 +2987,30 @@ type SetExpressionRequest struct {
 	Arguments SetExpressionArguments `json:"arguments"`
 	//
 	Command SetExpressionRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SetExpressionRequestType `json:"type"`
+}
+
+// SetExpressionResponseBody: Body of the SetExpressionResponse response.
+type SetExpressionResponseBody struct {
+	// The number of indexed child variables. The client can use this information to present the variables in a paged UI and fetch them in chunks. The value should be less than or equal to 2147483647 (2^31-1).
+	IndexedVariables *int32 `json:"indexedVariables,omitempty"`
+	// A memory reference to a location appropriate for this result. For pointer type eval results, this is generally a reference to the memory address contained in the pointer. This attribute may be returned by a debug adapter if corresponding capability `supportsMemoryReferences` is true.
+	MemoryReference string `json:"memoryReference,omitempty"`
+	// The number of named child variables. The client can use this information to present the variables in a paged UI and fetch them in chunks. The value should be less than or equal to 2147483647 (2^31-1).
+	NamedVariables *int32 `json:"namedVariables,omitempty"`
+	// Properties of a value that can be used to determine how to render the result in the UI.
+	PresentationHint *VariablePresentationHint `json:"presentationHint,omitempty"`
+	// The type of the value. This attribute should only be returned by a debug adapter if the corresponding capability `supportsVariableType` is true.
+	Type string `json:"type,omitempty"`
+	// The new value of the expression.
+	Value string `json:"value"`
+	// A reference that allows the client to request the location where the new value is declared. For example, if the new value is function pointer, the adapter may be able to look up the function's location. This should be present only if the adapter is likely to be able to resolve the location. This reference shares the same lifetime as the `variablesReference`. See 'Lifetime of Object References' in the Overview section for details.
+	ValueLocationReference *int32 `json:"valueLocationReference,omitempty"`
+	// If `variablesReference` is > 0, the evaluate result is structured and its children can be retrieved by passing `variablesReference` to the `variables` request as long as execution remains suspended. See 'Lifetime of Object References' in the Overview section for details.
+	VariablesReference *int32 `json:"variablesReference,omitempty"`
 }
 
 // SetExpressionResponseType enumerates the DAP values for the "type" property.
@@ -2136,13 +3023,15 @@ const (
 // SetExpressionResponse: SetExpressionResponse is a DAP SetExpressionResponse message.
 type SetExpressionResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body SetExpressionResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2150,7 +3039,10 @@ type SetExpressionResponse struct {
 }
 
 // SetFunctionBreakpointsArguments: Arguments for `setFunctionBreakpoints` request.
-type SetFunctionBreakpointsArguments struct{}
+type SetFunctionBreakpointsArguments struct {
+	// The function names of the breakpoints.
+	Breakpoints []FunctionBreakpoint `json:"breakpoints"`
+}
 
 // SetFunctionBreakpointsRequestCommand enumerates the DAP values for the "command" property.
 type SetFunctionBreakpointsRequestCommand string
@@ -2172,8 +3064,16 @@ type SetFunctionBreakpointsRequest struct {
 	Arguments SetFunctionBreakpointsArguments `json:"arguments"`
 	//
 	Command SetFunctionBreakpointsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SetFunctionBreakpointsRequestType `json:"type"`
+}
+
+// SetFunctionBreakpointsResponseBody: Body of the SetFunctionBreakpointsResponse response.
+type SetFunctionBreakpointsResponseBody struct {
+	// Information about the breakpoints. The array elements correspond to the elements of the `breakpoints` array.
+	Breakpoints []Breakpoint `json:"breakpoints"`
 }
 
 // SetFunctionBreakpointsResponseType enumerates the DAP values for the "type" property.
@@ -2186,13 +3086,15 @@ const (
 // SetFunctionBreakpointsResponse: SetFunctionBreakpointsResponse is a DAP SetFunctionBreakpointsResponse message.
 type SetFunctionBreakpointsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body SetFunctionBreakpointsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2200,7 +3102,10 @@ type SetFunctionBreakpointsResponse struct {
 }
 
 // SetInstructionBreakpointsArguments: Arguments for `setInstructionBreakpoints` request
-type SetInstructionBreakpointsArguments struct{}
+type SetInstructionBreakpointsArguments struct {
+	// The instruction references of the breakpoints
+	Breakpoints []InstructionBreakpoint `json:"breakpoints"`
+}
 
 // SetInstructionBreakpointsRequestCommand enumerates the DAP values for the "command" property.
 type SetInstructionBreakpointsRequestCommand string
@@ -2222,8 +3127,16 @@ type SetInstructionBreakpointsRequest struct {
 	Arguments SetInstructionBreakpointsArguments `json:"arguments"`
 	//
 	Command SetInstructionBreakpointsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SetInstructionBreakpointsRequestType `json:"type"`
+}
+
+// SetInstructionBreakpointsResponseBody: Body of the SetInstructionBreakpointsResponse response.
+type SetInstructionBreakpointsResponseBody struct {
+	// Information about the breakpoints. The array elements correspond to the elements of the `breakpoints` array.
+	Breakpoints []Breakpoint `json:"breakpoints"`
 }
 
 // SetInstructionBreakpointsResponseType enumerates the DAP values for the "type" property.
@@ -2236,13 +3149,15 @@ const (
 // SetInstructionBreakpointsResponse: SetInstructionBreakpointsResponse is a DAP SetInstructionBreakpointsResponse message.
 type SetInstructionBreakpointsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body SetInstructionBreakpointsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2250,7 +3165,16 @@ type SetInstructionBreakpointsResponse struct {
 }
 
 // SetVariableArguments: Arguments for `setVariable` request.
-type SetVariableArguments struct{}
+type SetVariableArguments struct {
+	// Specifies details on how to format the response value.
+	Format *ValueFormat `json:"format,omitempty"`
+	// The name of the variable in the container.
+	Name string `json:"name"`
+	// The value of the variable.
+	Value string `json:"value"`
+	// The reference of the variable container. The `variablesReference` must have been obtained in the current suspended state. See 'Lifetime of Object References' in the Overview section for details.
+	VariablesReference int32 `json:"variablesReference"`
+}
 
 // SetVariableRequestCommand enumerates the DAP values for the "command" property.
 type SetVariableRequestCommand string
@@ -2272,8 +3196,28 @@ type SetVariableRequest struct {
 	Arguments SetVariableArguments `json:"arguments"`
 	//
 	Command SetVariableRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SetVariableRequestType `json:"type"`
+}
+
+// SetVariableResponseBody: Body of the SetVariableResponse response.
+type SetVariableResponseBody struct {
+	// The number of indexed child variables. The client can use this information to present the variables in a paged UI and fetch them in chunks. The value should be less than or equal to 2147483647 (2^31-1).
+	IndexedVariables *int32 `json:"indexedVariables,omitempty"`
+	// A memory reference to a location appropriate for this result. For pointer type eval results, this is generally a reference to the memory address contained in the pointer. This attribute may be returned by a debug adapter if corresponding capability `supportsMemoryReferences` is true.
+	MemoryReference string `json:"memoryReference,omitempty"`
+	// The number of named child variables. The client can use this information to present the variables in a paged UI and fetch them in chunks. The value should be less than or equal to 2147483647 (2^31-1).
+	NamedVariables *int32 `json:"namedVariables,omitempty"`
+	// The type of the new value. Typically shown in the UI when hovering over the value.
+	Type string `json:"type,omitempty"`
+	// The new value of the variable.
+	Value string `json:"value"`
+	// A reference that allows the client to request the location where the new value is declared. For example, if the new value is function pointer, the adapter may be able to look up the function's location. This should be present only if the adapter is likely to be able to resolve the location. This reference shares the same lifetime as the `variablesReference`. See 'Lifetime of Object References' in the Overview section for details.
+	ValueLocationReference *int32 `json:"valueLocationReference,omitempty"`
+	// If `variablesReference` is > 0, the new value is structured and its children can be retrieved by passing `variablesReference` to the `variables` request as long as execution remains suspended. See 'Lifetime of Object References' in the Overview section for details. If this property is included in the response, any `variablesReference` previously associated with the updated variable, and those of its children, are no longer valid.
+	VariablesReference *int32 `json:"variablesReference,omitempty"`
 }
 
 // SetVariableResponseType enumerates the DAP values for the "type" property.
@@ -2286,27 +3230,73 @@ const (
 // SetVariableResponse: SetVariableResponse is a DAP SetVariableResponse message.
 type SetVariableResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body SetVariableResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
 	Type SetVariableResponseType `json:"type"`
 }
 
+// SourcePresentationHint enumerates the DAP values for the "presentationHint" property.
+type SourcePresentationHint string
+
+const (
+	SourcePresentationHintNormal      SourcePresentationHint = "normal"
+	SourcePresentationHintEmphasize   SourcePresentationHint = "emphasize"
+	SourcePresentationHintDeemphasize SourcePresentationHint = "deemphasize"
+)
+
 // Source: A `Source` is a descriptor for source code. It is returned from the debug adapter as part of a `StackFrame` and it is used by clients when specifying breakpoints.
-type Source struct{}
+type Source struct {
+	// Additional data that a debug adapter might want to loop through the client. The client should leave the data intact and persist it across sessions. The client should not interpret the data.
+	AdapterData any `json:"adapterData,omitempty"`
+	// The checksums associated with this file.
+	Checksums []Checksum `json:"checksums,omitempty"`
+	// The short name of the source. Every source returned from the debug adapter has a name. When sending a source to the debug adapter this name is optional.
+	Name string `json:"name,omitempty"`
+	// The origin of this source. For example, 'internal module', 'inlined content from source map', etc.
+	Origin string `json:"origin,omitempty"`
+	// The path of the source to be shown in the UI. It is only used to locate and load the content of the source if no `sourceReference` is specified (or its value is 0).
+	Path string `json:"path,omitempty"`
+	// A hint for how to present the source in the UI. A value of `deemphasize` can be used to indicate that the source is not available or that it is skipped on stepping.
+	PresentationHint SourcePresentationHint `json:"presentationHint,omitempty"`
+	// If the value > 0 the contents of the source must be retrieved through the `source` request (even if a path is specified). Since a `sourceReference` is only valid for a session, it can not be used to persist a source. The value should be less than or equal to 2147483647 (2^31-1).
+	SourceReference *int32 `json:"sourceReference,omitempty"`
+	// A list of sources that are related to this source. These may be the source that generated this source.
+	Sources []Source `json:"sources,omitempty"`
+}
 
 // SourceArguments: Arguments for `source` request.
-type SourceArguments struct{}
+type SourceArguments struct {
+	// Specifies the source content to load. Either `source.path` or `source.sourceReference` must be specified.
+	Source *Source `json:"source,omitempty"`
+	// The reference to the source. This is the same as `source.sourceReference`. This is provided for backward compatibility since old clients do not understand the `source` attribute.
+	SourceReference int32 `json:"sourceReference"`
+}
 
 // SourceBreakpoint: Properties of a breakpoint or logpoint passed to the `setBreakpoints` request.
-type SourceBreakpoint struct{}
+type SourceBreakpoint struct {
+	// Start position within source line of the breakpoint or logpoint. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column *int64 `json:"column,omitempty"`
+	// The expression for conditional breakpoints. It is only honored by a debug adapter if the corresponding capability `supportsConditionalBreakpoints` is true.
+	Condition string `json:"condition,omitempty"`
+	// The expression that controls how many hits of the breakpoint are ignored. The debug adapter is expected to interpret the expression as needed. The attribute is only honored by a debug adapter if the corresponding capability `supportsHitConditionalBreakpoints` is true. If both this property and `condition` are specified, `hitCondition` should be evaluated only if the `condition` is met, and the debug adapter should stop only if both conditions are met.
+	HitCondition string `json:"hitCondition,omitempty"`
+	// The source line of the breakpoint or logpoint.
+	Line int64 `json:"line"`
+	// If this attribute exists and is non-empty, the debug adapter must not 'break' (stop) but log the message instead. Expressions within `{}` are interpolated. The attribute is only honored by a debug adapter if the corresponding capability `supportsLogPoints` is true. If either `hitCondition` or `condition` is specified, then the message should only be logged if those conditions are met.
+	LogMessage string `json:"logMessage,omitempty"`
+	// The mode of this breakpoint. If defined, this must be one of the `breakpointModes` the debug adapter advertised in its `Capabilities`.
+	Mode string `json:"mode,omitempty"`
+}
 
 // SourceRequestCommand enumerates the DAP values for the "command" property.
 type SourceRequestCommand string
@@ -2328,8 +3318,18 @@ type SourceRequest struct {
 	Arguments SourceArguments `json:"arguments"`
 	//
 	Command SourceRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type SourceRequestType `json:"type"`
+}
+
+// SourceResponseBody: Body of the SourceResponse response.
+type SourceResponseBody struct {
+	// Content of the source reference.
+	Content string `json:"content"`
+	// Content type (MIME type) of the source.
+	MimeType string `json:"mimeType,omitempty"`
 }
 
 // SourceResponseType enumerates the DAP values for the "type" property.
@@ -2342,42 +3342,87 @@ const (
 // SourceResponse: SourceResponse is a DAP SourceResponse message.
 type SourceResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body SourceResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
 	Type SourceResponseType `json:"type"`
 }
 
+// StackFramePresentationHint enumerates the DAP values for the "presentationHint" property.
+type StackFramePresentationHint string
+
+const (
+	StackFramePresentationHintNormal StackFramePresentationHint = "normal"
+	StackFramePresentationHintLabel  StackFramePresentationHint = "label"
+	StackFramePresentationHintSubtle StackFramePresentationHint = "subtle"
+)
+
 // StackFrame: A Stackframe contains the source location.
-type StackFrame struct{}
+type StackFrame struct {
+	// Indicates whether this frame can be restarted with the `restartFrame` request. Clients should only use this if the debug adapter supports the `restart` request and the corresponding capability `supportsRestartFrame` is true. If a debug adapter has this capability, then `canRestart` defaults to `true` if the property is absent.
+	CanRestart *bool `json:"canRestart,omitempty"`
+	// Start position of the range covered by the stack frame. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based. If attribute `source` is missing or doesn't exist, `column` is 0 and should be ignored by the client.
+	Column int64 `json:"column"`
+	// End position of the range covered by the stack frame. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// The end line of the range covered by the stack frame.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// An identifier for the stack frame. It must be unique across all threads. This id can be used to retrieve the scopes of the frame with the `scopes` request or to restart the execution of a stack frame.
+	ID int32 `json:"id"`
+	// A memory reference for the current instruction pointer in this frame.
+	InstructionPointerReference string `json:"instructionPointerReference,omitempty"`
+	// The line within the source of the frame. If the source attribute is missing or doesn't exist, `line` is 0 and should be ignored by the client.
+	Line int64 `json:"line"`
+	// The module associated with this frame, if any.
+	ModuleId any `json:"moduleId,omitempty"`
+	// The name of the stack frame, typically a method name.
+	Name string `json:"name"`
+	// A hint for how to present this frame in the UI. A value of `label` can be used to indicate that the frame is an artificial frame that is used as a visual label or separator. A value of `subtle` can be used to change the appearance of a frame in a 'subtle' way.
+	PresentationHint StackFramePresentationHint `json:"presentationHint,omitempty"`
+	// The source of the frame.
+	Source *Source `json:"source,omitempty"`
+}
 
 // StackFrameFormat: StackFrameFormat is a DAP StackFrameFormat message.
 type StackFrameFormat struct {
+	// Display the value in hex.
+	Hex *bool `json:"hex,omitempty"`
 	// Includes all stack frames, including those the debug adapter might otherwise hide.
-	IncludeAll bool `json:"includeAll,omitempty"`
+	IncludeAll *bool `json:"includeAll,omitempty"`
 	// Displays the line number of the stack frame.
-	Line bool `json:"line,omitempty"`
+	Line *bool `json:"line,omitempty"`
 	// Displays the module of the stack frame.
-	Module bool `json:"module,omitempty"`
+	Module *bool `json:"module,omitempty"`
 	// Displays the names of parameters for the stack frame.
-	ParameterNames bool `json:"parameterNames,omitempty"`
+	ParameterNames *bool `json:"parameterNames,omitempty"`
 	// Displays the types of parameters for the stack frame.
-	ParameterTypes bool `json:"parameterTypes,omitempty"`
+	ParameterTypes *bool `json:"parameterTypes,omitempty"`
 	// Displays the values of parameters for the stack frame.
-	ParameterValues bool `json:"parameterValues,omitempty"`
+	ParameterValues *bool `json:"parameterValues,omitempty"`
 	// Displays parameters for the stack frame.
-	Parameters bool `json:"parameters,omitempty"`
+	Parameters *bool `json:"parameters,omitempty"`
 }
 
 // StackTraceArguments: Arguments for `stackTrace` request.
-type StackTraceArguments struct{}
+type StackTraceArguments struct {
+	// Specifies details on how to format the returned `StackFrame.name`. The debug adapter may format requested details in any way that would make sense to a developer. The attribute is only honored by a debug adapter if the corresponding capability `supportsValueFormattingOptions` is true.
+	Format *StackFrameFormat `json:"format,omitempty"`
+	// The maximum number of frames to return. If levels is not specified or 0, all frames are returned.
+	Levels *int64 `json:"levels,omitempty"`
+	// The index of the first frame to return; if omitted frames start at 0.
+	StartFrame *int64 `json:"startFrame,omitempty"`
+	// Retrieve the stacktrace for this thread.
+	ThreadId int32 `json:"threadId"`
+}
 
 // StackTraceRequestCommand enumerates the DAP values for the "command" property.
 type StackTraceRequestCommand string
@@ -2399,8 +3444,18 @@ type StackTraceRequest struct {
 	Arguments StackTraceArguments `json:"arguments"`
 	//
 	Command StackTraceRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type StackTraceRequestType `json:"type"`
+}
+
+// StackTraceResponseBody: Body of the StackTraceResponse response.
+type StackTraceResponseBody struct {
+	// The frames of the stack frame. If the array has length zero, there are no stack frames available. This means that there is no location information available.
+	StackFrames []StackFrame `json:"stackFrames"`
+	// The total number of frames available in the stack. If omitted or if `totalFrames` is larger than the available frames, a client is expected to request frames until a request returns less frames than requested (which indicates the end of the stack). Returning monotonically increasing `totalFrames` values for subsequent requests can be used to enforce paging in the client.
+	TotalFrames *int64 `json:"totalFrames,omitempty"`
 }
 
 // StackTraceResponseType enumerates the DAP values for the "type" property.
@@ -2413,13 +3468,15 @@ const (
 // StackTraceResponse: StackTraceResponse is a DAP StackTraceResponse message.
 type StackTraceResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body StackTraceResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2446,12 +3503,37 @@ type StartDebuggingRequest struct {
 	Arguments StartDebuggingRequestArguments `json:"arguments"`
 	//
 	Command StartDebuggingRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type StartDebuggingRequestType `json:"type"`
 }
 
+// StartDebuggingRequestArgumentsOutputPresentation enumerates the DAP values for the "outputPresentation" property.
+type StartDebuggingRequestArgumentsOutputPresentation string
+
+const (
+	StartDebuggingRequestArgumentsOutputPresentationSeparate        StartDebuggingRequestArgumentsOutputPresentation = "separate"
+	StartDebuggingRequestArgumentsOutputPresentationMergeWithParent StartDebuggingRequestArgumentsOutputPresentation = "mergeWithParent"
+)
+
+// StartDebuggingRequestArgumentsRequest enumerates the DAP values for the "request" property.
+type StartDebuggingRequestArgumentsRequest string
+
+const (
+	StartDebuggingRequestArgumentsRequestLaunch StartDebuggingRequestArgumentsRequest = "launch"
+	StartDebuggingRequestArgumentsRequestAttach StartDebuggingRequestArgumentsRequest = "attach"
+)
+
 // StartDebuggingRequestArguments: Arguments for `startDebugging` request.
-type StartDebuggingRequestArguments struct{}
+type StartDebuggingRequestArguments struct {
+	// Arguments passed to the new debug session. The arguments must only contain properties understood by the `launch` or `attach` requests of the debug adapter and they must not contain any client-specific properties (e.g. `type`) or client-specific features (e.g. substitutable 'variables').
+	Configuration map[string]any `json:"configuration"`
+	// Hints whether output of the child sessions should be presented separately or merged with that of the parent session's.
+	OutputPresentation StartDebuggingRequestArgumentsOutputPresentation `json:"outputPresentation,omitempty"`
+	// Indicates whether the new debug session should be started with a `launch` or `attach` request.
+	Request StartDebuggingRequestArgumentsRequest `json:"request"`
+}
 
 // StartDebuggingResponseType enumerates the DAP values for the "type" property.
 type StartDebuggingResponseType string
@@ -2470,6 +3552,8 @@ type StartDebuggingResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2477,7 +3561,14 @@ type StartDebuggingResponse struct {
 }
 
 // StepBackArguments: Arguments for `stepBack` request.
-type StepBackArguments struct{}
+type StepBackArguments struct {
+	// Stepping granularity to step. If no granularity is specified, a granularity of `statement` is assumed.
+	Granularity *SteppingGranularity `json:"granularity,omitempty"`
+	// If this flag is true, all other suspended threads are not resumed.
+	SingleThread *bool `json:"singleThread,omitempty"`
+	// Specifies the thread for which to resume execution for one step backwards (of the given granularity).
+	ThreadId int32 `json:"threadId"`
+}
 
 // StepBackRequestCommand enumerates the DAP values for the "command" property.
 type StepBackRequestCommand string
@@ -2499,6 +3590,8 @@ type StepBackRequest struct {
 	Arguments StepBackArguments `json:"arguments"`
 	//
 	Command StepBackRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type StepBackRequestType `json:"type"`
 }
@@ -2520,6 +3613,8 @@ type StepBackResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2527,7 +3622,16 @@ type StepBackResponse struct {
 }
 
 // StepInArguments: Arguments for `stepIn` request.
-type StepInArguments struct{}
+type StepInArguments struct {
+	// Stepping granularity. If no granularity is specified, a granularity of `statement` is assumed.
+	Granularity *SteppingGranularity `json:"granularity,omitempty"`
+	// If this flag is true, all other suspended threads are not resumed.
+	SingleThread *bool `json:"singleThread,omitempty"`
+	// Id of the target to step into.
+	TargetId *int32 `json:"targetId,omitempty"`
+	// Specifies the thread for which to resume execution for one step-into (of the given granularity).
+	ThreadId int32 `json:"threadId"`
+}
 
 // StepInRequestCommand enumerates the DAP values for the "command" property.
 type StepInRequestCommand string
@@ -2549,6 +3653,8 @@ type StepInRequest struct {
 	Arguments StepInArguments `json:"arguments"`
 	//
 	Command StepInRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type StepInRequestType `json:"type"`
 }
@@ -2570,6 +3676,8 @@ type StepInResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2577,10 +3685,26 @@ type StepInResponse struct {
 }
 
 // StepInTarget: A `StepInTarget` can be used in the `stepIn` request and determines into which single target the `stepIn` request should step.
-type StepInTarget struct{}
+type StepInTarget struct {
+	// Start position of the range covered by the step in target. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	Column *int64 `json:"column,omitempty"`
+	// End position of the range covered by the step in target. It is measured in UTF-16 code units and the client capability `columnsStartAt1` determines whether it is 0- or 1-based.
+	EndColumn *int64 `json:"endColumn,omitempty"`
+	// The end line of the range covered by the step-in target.
+	EndLine *int64 `json:"endLine,omitempty"`
+	// Unique identifier for a step-in target.
+	ID int32 `json:"id"`
+	// The name of the step-in target (shown in the UI).
+	Label string `json:"label"`
+	// The line of the step-in target.
+	Line *int64 `json:"line,omitempty"`
+}
 
 // StepInTargetsArguments: Arguments for `stepInTargets` request.
-type StepInTargetsArguments struct{}
+type StepInTargetsArguments struct {
+	// The stack frame for which to retrieve the possible step-in targets.
+	FrameId int32 `json:"frameId"`
+}
 
 // StepInTargetsRequestCommand enumerates the DAP values for the "command" property.
 type StepInTargetsRequestCommand string
@@ -2602,8 +3726,16 @@ type StepInTargetsRequest struct {
 	Arguments StepInTargetsArguments `json:"arguments"`
 	//
 	Command StepInTargetsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type StepInTargetsRequestType `json:"type"`
+}
+
+// StepInTargetsResponseBody: Body of the StepInTargetsResponse response.
+type StepInTargetsResponseBody struct {
+	// The possible step-in targets of the specified source location.
+	Targets []StepInTarget `json:"targets"`
 }
 
 // StepInTargetsResponseType enumerates the DAP values for the "type" property.
@@ -2616,13 +3748,15 @@ const (
 // StepInTargetsResponse: StepInTargetsResponse is a DAP StepInTargetsResponse message.
 type StepInTargetsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body StepInTargetsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2630,7 +3764,14 @@ type StepInTargetsResponse struct {
 }
 
 // StepOutArguments: Arguments for `stepOut` request.
-type StepOutArguments struct{}
+type StepOutArguments struct {
+	// Stepping granularity. If no granularity is specified, a granularity of `statement` is assumed.
+	Granularity *SteppingGranularity `json:"granularity,omitempty"`
+	// If this flag is true, all other suspended threads are not resumed.
+	SingleThread *bool `json:"singleThread,omitempty"`
+	// Specifies the thread for which to resume execution for one step-out (of the given granularity).
+	ThreadId int32 `json:"threadId"`
+}
 
 // StepOutRequestCommand enumerates the DAP values for the "command" property.
 type StepOutRequestCommand string
@@ -2652,6 +3793,8 @@ type StepOutRequest struct {
 	Arguments StepOutArguments `json:"arguments"`
 	//
 	Command StepOutRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type StepOutRequestType `json:"type"`
 }
@@ -2673,6 +3816,8 @@ type StepOutResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2691,19 +3836,19 @@ const (
 // StoppedEventBody: Body of the StoppedEvent event.
 type StoppedEventBody struct {
 	// If `allThreadsStopped` is true, a debug adapter can announce that all threads have stopped. - The client should use this information to enable that all threads can be expanded to access their stacktraces. - If the attribute is missing or false, only the thread with the given `threadId` can be expanded.
-	AllThreadsStopped bool `json:"allThreadsStopped,omitempty"`
+	AllThreadsStopped *bool `json:"allThreadsStopped,omitempty"`
 	// The full reason for the event, e.g. 'Paused on exception'. This string is shown in the UI as is and can be translated.
 	Description string `json:"description,omitempty"`
 	// Ids of the breakpoints that triggered the event. In most cases there is only a single breakpoint but here are some examples for multiple breakpoints: - Different types of breakpoints map to the same location. - Multiple source breakpoints get collapsed to the same instruction by the compiler/runtime. - Multiple function breakpoints with different function names map to the same location.
 	HitBreakpointIds []int32 `json:"hitBreakpointIds,omitempty"`
 	// A value of true hints to the client that this event should not change the focus.
-	PreserveFocusHint bool `json:"preserveFocusHint,omitempty"`
+	PreserveFocusHint *bool `json:"preserveFocusHint,omitempty"`
 	// The reason for the event. For backward compatibility this string is shown in the UI if the `description` attribute is missing (but it must not be translated).
 	Reason string `json:"reason"`
 	// Additional information. E.g. if reason is `exception`, text contains the exception name. This string is shown in the UI.
 	Text string `json:"text,omitempty"`
 	// The thread which was stopped.
-	ThreadId int32 `json:"threadId,omitempty"`
+	ThreadId *int32 `json:"threadId,omitempty"`
 }
 
 // StoppedEventEvent enumerates the DAP values for the "event" property.
@@ -2726,12 +3871,17 @@ type StoppedEvent struct {
 	Body StoppedEventBody `json:"body"`
 	//
 	Event StoppedEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type StoppedEventType `json:"type"`
 }
 
 // TerminateArguments: Arguments for `terminate` request.
-type TerminateArguments struct{}
+type TerminateArguments struct {
+	// A value of true indicates that this `terminate` request is part of a restart sequence.
+	Restart *bool `json:"restart,omitempty"`
+}
 
 // TerminateRequestCommand enumerates the DAP values for the "command" property.
 type TerminateRequestCommand string
@@ -2750,9 +3900,11 @@ const (
 // TerminateRequest: TerminateRequest is a DAP TerminateRequest message.
 type TerminateRequest struct {
 	//
-	Arguments TerminateArguments `json:"arguments,omitempty"`
+	Arguments *TerminateArguments `json:"arguments,omitempty"`
 	//
 	Command TerminateRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type TerminateRequestType `json:"type"`
 }
@@ -2774,6 +3926,8 @@ type TerminateResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2781,7 +3935,10 @@ type TerminateResponse struct {
 }
 
 // TerminateThreadsArguments: Arguments for `terminateThreads` request.
-type TerminateThreadsArguments struct{}
+type TerminateThreadsArguments struct {
+	// Ids of threads to be terminated.
+	ThreadIds []int32 `json:"threadIds,omitempty"`
+}
 
 // TerminateThreadsRequestCommand enumerates the DAP values for the "command" property.
 type TerminateThreadsRequestCommand string
@@ -2803,6 +3960,8 @@ type TerminateThreadsRequest struct {
 	Arguments TerminateThreadsArguments `json:"arguments"`
 	//
 	Command TerminateThreadsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type TerminateThreadsRequestType `json:"type"`
 }
@@ -2824,6 +3983,8 @@ type TerminateThreadsResponse struct {
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2853,15 +4014,22 @@ const (
 // TerminatedEvent: TerminatedEvent is a DAP TerminatedEvent message.
 type TerminatedEvent struct {
 	//
-	Body TerminatedEventBody `json:"body,omitempty"`
+	Body *TerminatedEventBody `json:"body,omitempty"`
 	//
 	Event TerminatedEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type TerminatedEventType `json:"type"`
 }
 
 // Thread: A Thread
-type Thread struct{}
+type Thread struct {
+	// Unique identifier for the thread.
+	ID int32 `json:"id"`
+	// The name of the thread.
+	Name string `json:"name"`
+}
 
 // ThreadEventBody: Body of the ThreadEvent event.
 type ThreadEventBody struct {
@@ -2891,6 +4059,8 @@ type ThreadEvent struct {
 	Body ThreadEventBody `json:"body"`
 	//
 	Event ThreadEventEvent `json:"event"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ThreadEventType `json:"type"`
 }
@@ -2915,8 +4085,16 @@ type ThreadsRequest struct {
 	Arguments any `json:"arguments,omitempty"`
 	//
 	Command ThreadsRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type ThreadsRequestType `json:"type"`
+}
+
+// ThreadsResponseBody: Body of the ThreadsResponse response.
+type ThreadsResponseBody struct {
+	// All threads.
+	Threads []Thread `json:"threads"`
 }
 
 // ThreadsResponseType enumerates the DAP values for the "type" property.
@@ -2929,13 +4107,15 @@ const (
 // ThreadsResponse: ThreadsResponse is a DAP ThreadsResponse message.
 type ThreadsResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body ThreadsResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -2943,16 +4123,70 @@ type ThreadsResponse struct {
 }
 
 // ValueFormat: Provides formatting information for a value.
-type ValueFormat struct{}
+type ValueFormat struct {
+	// Display the value in hex.
+	Hex *bool `json:"hex,omitempty"`
+}
 
 // Variable: A Variable is a name/value pair. The `type` attribute is shown if space permits or when hovering over the variable's name. The `kind` attribute is used to render additional properties of the variable, e.g. different icons can be used to indicate that a variable is public or private. If the value is structured (has children), a handle is provided to retrieve the children with the `variables` request. If the number of named or indexed children is large, the numbers should be returned via the `namedVariables` and `indexedVariables` attributes. The client can use this information to present the children in a paged UI and fetch them in chunks.
-type Variable struct{}
+type Variable struct {
+	// A reference that allows the client to request the location where the variable is declared. This should be present only if the adapter is likely to be able to resolve the location. This reference shares the same lifetime as the `variablesReference`. See 'Lifetime of Object References' in the Overview section for details.
+	DeclarationLocationReference *int32 `json:"declarationLocationReference,omitempty"`
+	// The evaluatable name of this variable which can be passed to the `evaluate` request to fetch the variable's value.
+	EvaluateName string `json:"evaluateName,omitempty"`
+	// The number of indexed child variables. The client can use this information to present the children in a paged UI and fetch them in chunks.
+	IndexedVariables *int32 `json:"indexedVariables,omitempty"`
+	// A memory reference associated with this variable. For pointer type variables, this is generally a reference to the memory address contained in the pointer. For executable data, this reference may later be used in a `disassemble` request. This attribute may be returned by a debug adapter if corresponding capability `supportsMemoryReferences` is true.
+	MemoryReference string `json:"memoryReference,omitempty"`
+	// The variable's name.
+	Name string `json:"name"`
+	// The number of named child variables. The client can use this information to present the children in a paged UI and fetch them in chunks.
+	NamedVariables *int32 `json:"namedVariables,omitempty"`
+	// Properties of a variable that can be used to determine how to render the variable in the UI.
+	PresentationHint *VariablePresentationHint `json:"presentationHint,omitempty"`
+	// The type of the variable's value. Typically shown in the UI when hovering over the value. This attribute should only be returned by a debug adapter if the corresponding capability `supportsVariableType` is true.
+	Type string `json:"type,omitempty"`
+	// The variable's value. This can be a multi-line text, e.g. for a function the body of a function. For structured variables (which do not have a simple value), it is recommended to provide a one-line representation of the structured object. This helps to identify the structured object in the collapsed state when its children are not yet visible. An empty string can be used if no value should be shown in the UI.
+	Value string `json:"value"`
+	// A reference that allows the client to request the location where the variable's value is declared. For example, if the variable contains a function pointer, the adapter may be able to look up the function's location. This should be present only if the adapter is likely to be able to resolve the location. This reference shares the same lifetime as the `variablesReference`. See 'Lifetime of Object References' in the Overview section for details.
+	ValueLocationReference *int32 `json:"valueLocationReference,omitempty"`
+	// If `variablesReference` is > 0, the variable is structured and its children can be retrieved by passing `variablesReference` to the `variables` request as long as execution remains suspended. See 'Lifetime of Object References' in the Overview section for details.
+	VariablesReference int32 `json:"variablesReference"`
+}
 
 // VariablePresentationHint: Properties of a variable that can be used to determine how to render the variable in the UI.
-type VariablePresentationHint struct{}
+type VariablePresentationHint struct {
+	// Set of attributes represented as an array of strings. Before introducing additional values, try to use the listed values.
+	Attributes []string `json:"attributes,omitempty"`
+	// The kind of variable. Before introducing additional values, try to use the listed values.
+	Kind string `json:"kind,omitempty"`
+	// If true, clients can present the variable with a UI that supports a specific gesture to trigger its evaluation. This mechanism can be used for properties that require executing code when retrieving their value and where the code execution can be expensive and/or produce side-effects. A typical example are properties based on a getter function. Please note that in addition to the `lazy` flag, the variable's `variablesReference` is expected to refer to a variable that will provide the value through another `variable` request.
+	Lazy *bool `json:"lazy,omitempty"`
+	// Visibility of variable. Before introducing additional values, try to use the listed values.
+	Visibility string `json:"visibility,omitempty"`
+}
+
+// VariablesArgumentsFilter enumerates the DAP values for the "filter" property.
+type VariablesArgumentsFilter string
+
+const (
+	VariablesArgumentsFilterIndexed VariablesArgumentsFilter = "indexed"
+	VariablesArgumentsFilterNamed   VariablesArgumentsFilter = "named"
+)
 
 // VariablesArguments: Arguments for `variables` request.
-type VariablesArguments struct{}
+type VariablesArguments struct {
+	// The number of variables to return. If count is missing or 0, all variables are returned. If fewer than `count` variables are returned, the client should assume no further variables are available. The attribute is only honored by a debug adapter if the corresponding capability `supportsVariablePaging` is true.
+	Count *int64 `json:"count,omitempty"`
+	// Filter to limit the child variables to either named or indexed. If omitted, both types are fetched.
+	Filter VariablesArgumentsFilter `json:"filter,omitempty"`
+	// Specifies details on how to format the Variable values. The attribute is only honored by a debug adapter if the corresponding capability `supportsValueFormattingOptions` is true.
+	Format *ValueFormat `json:"format,omitempty"`
+	// The index of the first variable to return; if omitted children start at 0. If the value of `start` exceeeds the number of available variables, the debug adapter should return an empty array. The attribute is only honored by a debug adapter if the corresponding capability `supportsVariablePaging` is true.
+	Start *int64 `json:"start,omitempty"`
+	// The variable for which to retrieve its children. The `variablesReference` must have been obtained in the current suspended state. See 'Lifetime of Object References' in the Overview section for details.
+	VariablesReference int32 `json:"variablesReference"`
+}
 
 // VariablesRequestCommand enumerates the DAP values for the "command" property.
 type VariablesRequestCommand string
@@ -2974,8 +4208,16 @@ type VariablesRequest struct {
 	Arguments VariablesArguments `json:"arguments"`
 	//
 	Command VariablesRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type VariablesRequestType `json:"type"`
+}
+
+// VariablesResponseBody: Body of the VariablesResponse response.
+type VariablesResponseBody struct {
+	// All (or a range) of variables for the given variable reference.
+	Variables []Variable `json:"variables"`
 }
 
 // VariablesResponseType enumerates the DAP values for the "type" property.
@@ -2988,13 +4230,15 @@ const (
 // VariablesResponse: VariablesResponse is a DAP VariablesResponse message.
 type VariablesResponse struct {
 	//
-	Body map[string]any `json:"body"`
+	Body VariablesResponseBody `json:"body"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
@@ -3002,7 +4246,16 @@ type VariablesResponse struct {
 }
 
 // WriteMemoryArguments: Arguments for `writeMemory` request.
-type WriteMemoryArguments struct{}
+type WriteMemoryArguments struct {
+	// Property to control partial writes. If true, the debug adapter should attempt to write memory even if the entire memory region is not writable. In such a case the debug adapter should stop after hitting the first byte of memory that cannot be written and return the number of bytes written in the response via the `offset` and `bytesWritten` properties. If false or missing, a debug adapter should attempt to verify the region is writable before writing, and fail the response if it is not.
+	AllowPartial *bool `json:"allowPartial,omitempty"`
+	// Bytes to write, encoded using base64.
+	Data string `json:"data"`
+	// Memory reference to the base location to which data should be written.
+	MemoryReference string `json:"memoryReference"`
+	// Offset (in bytes) to be applied to the reference location before writing data. Can be negative.
+	Offset *int64 `json:"offset,omitempty"`
+}
 
 // WriteMemoryRequestCommand enumerates the DAP values for the "command" property.
 type WriteMemoryRequestCommand string
@@ -3024,8 +4277,18 @@ type WriteMemoryRequest struct {
 	Arguments WriteMemoryArguments `json:"arguments"`
 	//
 	Command WriteMemoryRequestCommand `json:"command"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	//
 	Type WriteMemoryRequestType `json:"type"`
+}
+
+// WriteMemoryResponseBody: Body of the WriteMemoryResponse response.
+type WriteMemoryResponseBody struct {
+	// Property that should be returned when `allowPartial` is true to indicate the number of bytes starting from address that were successfully written.
+	BytesWritten *int64 `json:"bytesWritten,omitempty"`
+	// Property that should be returned when `allowPartial` is true to indicate the offset of the first byte of data successfully written. Can be negative.
+	Offset *int64 `json:"offset,omitempty"`
 }
 
 // WriteMemoryResponseType enumerates the DAP values for the "type" property.
@@ -3038,13 +4301,15 @@ const (
 // WriteMemoryResponse: WriteMemoryResponse is a DAP WriteMemoryResponse message.
 type WriteMemoryResponse struct {
 	//
-	Body map[string]any `json:"body,omitempty"`
+	Body *WriteMemoryResponseBody `json:"body,omitempty"`
 	// The command requested.
 	Command string `json:"command"`
 	// Contains the raw error in short form if `success` is false. This raw error might be interpreted by the client and is not shown in the UI. Some predefined values exist.
 	Message string `json:"message,omitempty"`
 	// Sequence number of the corresponding request.
 	RequestSeq int32 `json:"request_seq"`
+	// Sequence number of the message (also known as message ID). The `seq` for the first message sent by a client or debug adapter is 1, and for each subsequent message is 1 greater than the previous message sent by that actor. `seq` can be used to order requests, responses, and events, and to associate requests with their corresponding responses. For protocol messages of type `request` the sequence number can be used to cancel the request.
+	Seq int32 `json:"seq"`
 	// Outcome of the request. If true, the request was successful and the `body` attribute may contain the result of the request. If the value is false, the attribute `message` contains the error in short form and the `body` may contain additional information (see `ErrorResponse.body.error`).
 	Success bool `json:"success"`
 	//
