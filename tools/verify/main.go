@@ -174,23 +174,13 @@ func checks(root, jar string) []Check {
 	}
 
 	// Tier 1: the lifecycle and boundary models.
-	//
-	// The lifecycle model is unfinished, and two things about its state are
-	// facts of the repository rather than judgements: its check needs a
-	// configuration file that does not exist (the one on disk does not name a
-	// specification), and the intended property set is still changing under
-	// concurrent work. It is registered here deferred, with the reason, so it
-	// stays visible in -list and cannot be forgotten - rather than being
-	// omitted from the table or left to fail on every run.
 	lifecycle := "spec/lifecycle"
 	boundary := "spec/boundary"
 	tier1 := []Check{
 		func() Check {
 			c := tlc(jar, lifecycle, "DapLifecycle.cfg", "DapLifecycle.tla", cleanTLC())
 			c.Name = "lifecycle-clean"
-			c.Desc = "lifecycle model checks clean under the full invariant set"
-			c.Skip = "the model is under active revision: DapLifecycle.cfg does not specify a SPECIFICATION, " +
-				"and the intended invariant set is not settled. Enable by rewriting the check once the model is final."
+			c.Desc = "lifecycle model checks clean under the full invariant set and OutboxDrains liveness"
 			return c
 		}(),
 		func() Check {
