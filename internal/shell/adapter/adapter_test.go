@@ -323,3 +323,122 @@ func TestBackendEnvAndRemoteAttach(t *testing.T) {
 	defer rwc.Close()
 	<-accepted
 }
+
+func TestLLDBDebugpyAndJSDebugBackends(t *testing.T) {
+	overrides := map[string]string{"FOO": "bar"}
+
+	// LLDBBackend
+	lldb := &LLDBBackend{Cwd: "/work", Env: overrides, Target: "127.0.0.1:4321"}
+	if lldb.AdapterID() != "lldb-dap" || lldb.LaunchAfterConfiguration() || lldb.CoreRequestType() != "attach" {
+		t.Fatalf("unexpected LLDB metadata")
+	}
+	if _, err := lldb.LaunchArgs("source", "/a.c", false, nil); err == nil {
+		t.Fatal("expected source mode error for lldb-dap")
+	}
+	lLaunch, err := lldb.LaunchArgs("binary", "/a.out", true, []string{"--flag"})
+	if err != nil {
+		t.Fatalf("LLDB LaunchArgs: %v", err)
+	}
+	if lLaunch["program"] != "/a.out" || lLaunch["cwd"] != "/work" || lLaunch["stopOnEntry"] != true {
+		t.Fatalf("unexpected LLDB LaunchArgs: %#v", lLaunch)
+	}
+	if lEnv, ok := lLaunch["env"].(map[string]string); !ok || lEnv["FOO"] != "bar" {
+		t.Fatalf("unexpected LLDB env: %#v", lLaunch["env"])
+	}
+	lRemoteAttach, err := lldb.AttachArgs(0, "/a.out", true)
+	if err != nil || !reflect.DeepEqual(lRemoteAttach["attachCommands"], []string{"gdb-remote 127.0.0.1:4321"}) {
+		t.Fatalf("unexpected LLDB remote AttachArgs: %#v err=%v", lRemoteAttach, err)
+	}
+	lPIDAttach, err := lldb.AttachArgs(55, "/a.out", false)
+	if err != nil || lPIDAttach["pid"] != 55 {
+		t.Fatalf("unexpected LLDB PID AttachArgs: %#v err=%v", lPIDAttach, err)
+	}
+	lCore, err := lldb.CoreArgs("/a.out", "/tmp/core")
+	if err != nil || lCore["coreFile"] != "/tmp/core" || lCore["program"] != "/a.out" {
+		t.Fatalf("unexpected LLDB CoreArgs: %#v err=%v", lCore, err)
+	}
+	if got, err := ResolveLLDBDAPPath("/custom/lldb-dap"); err != nil || got != "/custom/lldb-dap" {
+		t.Fatalf("ResolveLLDBDAPPath explicit: %q %v", got, err)
+	}
+	t.Setenv("LLDB_DAP_PATH", "/env/lldb-dap")
+	if got, err := ResolveLLDBDAPPath(""); err != nil || got != "/env/lldb-dap" {
+		t.Fatalf("ResolveLLDBDAPPath env: %q %v", got, err)
+	}
+
+	// DebugpyBackend
+	py := &DebugpyBackend{Cwd: "/pywork", Env: overrides}
+	if py.AdapterID() != "debugpy" || py.LaunchAfterConfiguration() {
+		t.Fatalf("unexpected Debugpy metadata")
+	}
+	pyLaunch, err := py.LaunchArgs("source", "/pywork/app.py", true, []string{"x"})
+	if err != nil {
+		t.Fatalf("Debugpy LaunchArgs source: %v", err)
+	}
+	if pyLaunch["console"] != "internalConsole" || pyLaunch["subProcess"] != true || pyLaunch["justMyCode"] != true {
+		t.Fatalf("unexpected Debugpy LaunchArgs: %#v", pyLaunch)
+	}
+	pyMod, err := py.LaunchArgs("module", "pytest", false, []string{"-q"})
+	if err != nil || pyMod["module"] != "pytest" {
+		t.Fatalf("unexpected Debugpy LaunchArgs module: %#v err=%v", pyMod, err)
+	}
+	if _, err := py.CoreArgs("/a.py", "/c"); err == nil {
+		t.Fatal("expected core error for debugpy")
+	}
+	child, err := py.ChildBackend(map[string]any{
+		"connect": map[string]any{"host": "127.0.0.1", "port": float64(5678)},
+	})
+	if err != nil {
+		t.Fatalf("Debugpy ChildBackend: %v", err)
+	}
+	pyChild, ok := child.(*DebugpyBackend)
+	if !ok || pyChild.RemoteAddr != "127.0.0.1:5678" {
+		t.Fatalf("unexpected Debugpy child backend: %#v", child)
+	}
+	cAttach, err := pyChild.AttachArgs(0, "", false)
+	if err != nil || cAttach["request"] != "attach" {
+		t.Fatalf("unexpected Debugpy remote AttachArgs: %#v err=%v", cAttach, err)
+	}
+	if _, err := py.ChildBackend(map[string]any{}); err == nil {
+		t.Fatal("expected error for missing connect in Debugpy ChildBackend")
+	}
+	if _, err := py.ChildBackend(map[string]any{"connect": map[string]any{"port": 99999}}); err == nil {
+		t.Fatal("expected error for out-of-range port in Debugpy ChildBackend")
+	}
+
+	// JSDebugBackend
+	js := &JSDebugBackend{Cwd: "/jswork", Env: overrides, InspectHost: "127.0.0.1", InspectPort: 9229}
+	if js.AdapterID() != "pwa-node" || !js.DelegatesToChild() || js.LaunchAfterConfiguration() {
+		t.Fatalf("unexpected JSDebug metadata")
+	}
+	jsLaunch, err := js.LaunchArgs("source", "/jswork/index.js", true, []string{"a"})
+	if err != nil {
+		t.Fatalf("JSDebug LaunchArgs: %v", err)
+	}
+	if jsLaunch["type"] != "pwa-node" || jsLaunch["sourceMaps"] != true || jsLaunch["console"] != "internalConsole" || jsLaunch["outputCapture"] != "std" {
+		t.Fatalf("unexpected JSDebug LaunchArgs: %#v", jsLaunch)
+	}
+	jsAttach, err := js.AttachArgs(0, "", false)
+	if err != nil || jsAttach["address"] != "127.0.0.1" || jsAttach["port"] != 9229 {
+		t.Fatalf("unexpected JSDebug remote AttachArgs: %#v err=%v", jsAttach, err)
+	}
+	jsRemote := &JSDebugBackend{RemoteAddr: "127.0.0.1:9230"}
+	jsRemAttach, err := jsRemote.AttachArgs(0, "", false)
+	if err != nil || jsRemAttach["address"] != "127.0.0.1" || jsRemAttach["port"] != 9230 {
+		t.Fatalf("unexpected JSDebug RemoteAddr AttachArgs: %#v err=%v", jsRemAttach, err)
+	}
+	if _, err := js.CoreArgs("/a.js", "/c"); err == nil {
+		t.Fatal("expected core error for js-debug")
+	}
+	if _, err := js.ChildBackend(nil); err == nil {
+		t.Fatal("expected ChildBackend error when parent has no listenAddr")
+	}
+	js.listenAddr = "127.0.0.1:41234"
+	jsChildRaw, err := js.ChildBackend(nil)
+	if err != nil {
+		t.Fatalf("JSDebug ChildBackend: %v", err)
+	}
+	jsChild, ok := jsChildRaw.(*JSDebugBackend)
+	if !ok || jsChild.DelegatesToChild() || jsChild.RemoteAddr != "127.0.0.1:41234" {
+		t.Fatalf("unexpected JSDebug child backend: %#v", jsChildRaw)
+	}
+}

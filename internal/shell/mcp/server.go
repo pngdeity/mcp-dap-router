@@ -148,6 +148,13 @@ func (s *Server) recordOwner(sid core.ServerID, c caller) {
 	s.mu.Lock()
 	s.owners[sid] = c.session
 	s.mu.Unlock()
+	if parent := s.svc.Router().ParentID(sid); parent != 0 && parent != sid {
+		s.mu.Lock()
+		if s.owners[parent] == nil {
+			s.owners[parent] = c.session
+		}
+		s.mu.Unlock()
+	}
 }
 
 func (s *Server) clearOwner(sid core.ServerID) {
@@ -274,21 +281,21 @@ func callerFromRequest(req *mcp.CallToolRequest) caller {
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_launch",
-		Description: "Spawn a new isolated DAP debug session (gdb, delve, bash, or dotnet/netcoredbg) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
+		Description: "Spawn a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bash, or dotnet/netcoredbg) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.LaunchParams) (*mcp.CallToolResult, any, error) {
 		return s.handleLaunch(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_attach",
-		Description: "Attach a new isolated DAP debug session (gdb, delve, or dotnet/netcoredbg) to a live process ID or remote target (host/port/target).",
+		Description: "Attach a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, or dotnet/netcoredbg) to a live process ID or remote target (host/port/target).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
 		return s.handleAttach(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_core",
-		Description: "Open a post-mortem core dump in a new isolated DAP debug session (gdb or delve).",
+		Description: "Open a post-mortem core dump in a new isolated DAP debug session (gdb, lldb, or delve).",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.CoreParams) (*mcp.CallToolResult, any, error) {
 		return s.handleCore(ctx, callerFromRequest(req), in)
 	})
@@ -423,9 +430,9 @@ func (s *Server) registerTools() {
 func (s *Server) registerPrompts() {
 	s.mcp.AddPrompt(&mcp.Prompt{
 		Name:        "debug-session",
-		Description: "Step-by-step interactive debugging workflow using mcp-dap-router (gdb, delve, bash, or dotnet).",
+		Description: "Step-by-step interactive debugging workflow using mcp-dap-router (gdb, lldb, delve, python, node, bash, or dotnet).",
 		Arguments: []*mcp.PromptArgument{
-			{Name: "debugger", Description: "Target debugger (gdb, delve, bash, or dotnet)", Required: true},
+			{Name: "debugger", Description: "Target debugger (gdb, lldb, delve, python, node, bash, or dotnet)", Required: true},
 			{Name: "target", Description: "Executable, .dll, or script path", Required: true},
 		},
 	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {

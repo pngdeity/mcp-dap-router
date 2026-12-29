@@ -75,6 +75,39 @@ func (p *procRWC) Close() error {
 	return p.closeE
 }
 
+// ChildBackendProvider is optionally implemented by parent backends whose
+// startDebugging child sessions must connect back to an adapter-managed TCP
+// endpoint rather than spawning a fresh adapter process.
+type ChildBackendProvider interface {
+	ChildBackend(cfg map[string]any) (Backend, error)
+}
+
+// DelegatingBackend is optionally implemented by bootstrap/coordinator adapters
+// (such as vscode-js-debug) whose execution and stopped events occur on a
+// spawned startDebugging child session rather than on the parent connection.
+type DelegatingBackend interface {
+	DelegatesToChild() bool
+}
+
+func walkUpForFile(relParts ...string) (string, bool) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", false
+	}
+	dir := cwd
+	for {
+		cand := filepath.Join(append([]string{dir}, relParts...)...)
+		if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+			return cand, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 // mergeProcessEnv copies the current process environment and applies overrides.
 // Required for GDB native DAP, whose launch.py calls inf.clear_env() whenever
 // an env map is passed.
@@ -313,19 +346,8 @@ func ResolveDelvePath(explicit string) (string, error) {
 	if p, err := exec.LookPath("dlv"); err == nil {
 		return p, nil
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		dir := cwd
-		for {
-			cand := filepath.Join(dir, "bin", "dlv")
-			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
-				return cand, nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
+	if cand, ok := walkUpForFile("bin", "dlv"); ok {
+		return cand, nil
 	}
 	return "", fmt.Errorf("adapter: dlv not found; set delvePath, DELVE_PATH, install on PATH, or fetch into bin/dlv")
 }

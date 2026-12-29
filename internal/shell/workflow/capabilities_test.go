@@ -879,3 +879,136 @@ func TestConditionalLogpointDataBPAndReadMemoryCapabilityGating(t *testing.T) {
 		t.Fatalf("ReadMemory: %+v err=%v", mem, err)
 	}
 }
+
+type fakeDelegatingBackend struct {
+	*adapter.PipeBackend
+	isChild     bool
+	childCreate func() (adapter.Backend, error)
+}
+
+func (f *fakeDelegatingBackend) DelegatesToChild() bool { return !f.isChild }
+func (f *fakeDelegatingBackend) ChildBackend(_ map[string]any) (adapter.Backend, error) {
+	return f.childCreate()
+}
+
+func TestDelegatingBackendLaunchReturnsChildAndStopCleansParent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	makeChild := func() (adapter.Backend, error) {
+		c1, c2 := net.Pipe()
+		sc := dapwire.NewConn(c2)
+		go func() {
+			defer sc.Close()
+			seq := int32(0)
+			next := func() int32 { seq++; return seq }
+			for {
+				env, _, err := sc.ReadEnvelope()
+				if err != nil {
+					return
+				}
+				switch env.Command {
+				case "initialize":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"supportsConfigurationDoneRequest": true,
+					})
+					_ = sc.WriteRaw(resp)
+					ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+					_ = sc.WriteRaw(ev)
+				case "configurationDone":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					ev, _ := dapwire.BuildEvent(next(), "stopped", map[string]any{"reason": "breakpoint", "threadId": 1})
+					_ = sc.WriteRaw(ev)
+				case "stackTrace":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"stackFrames": []map[string]any{{"id": 0, "name": "childMain", "line": 4, "column": 1}},
+					})
+					_ = sc.WriteRaw(resp)
+				case "disconnect":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					return
+				default:
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+				}
+			}
+		}()
+		return &fakeDelegatingBackend{
+			PipeBackend: &adapter.PipeBackend{RWC: c1, ID: "pwa-node"},
+			isChild:     true,
+		}, nil
+	}
+
+	r := router.New()
+	t.Cleanup(func() { r.CloseAll(context.Background()) })
+	svc := New(r, func(BackendConfig) (adapter.Backend, error) {
+		p1, p2 := net.Pipe()
+		sc := dapwire.NewConn(p2)
+		go func() {
+			defer sc.Close()
+			seq := int32(0)
+			next := func() int32 { seq++; return seq }
+			for {
+				env, _, err := sc.ReadEnvelope()
+				if err != nil {
+					return
+				}
+				switch env.Command {
+				case "initialize":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+						"supportsConfigurationDoneRequest": true,
+					})
+					_ = sc.WriteRaw(resp)
+					ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+					_ = sc.WriteRaw(ev)
+				case "configurationDone":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					req, _ := dapwire.BuildRequest(next(), "startDebugging", map[string]any{
+						"request":       "launch",
+						"configuration": map[string]any{"__pendingTargetId": "target-1"},
+					})
+					_ = sc.WriteRaw(req)
+				case "disconnect":
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+					return
+				default:
+					resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+					_ = sc.WriteRaw(resp)
+				}
+			}
+		}()
+		return &fakeDelegatingBackend{
+			PipeBackend: &adapter.PipeBackend{RWC: p1, ID: "pwa-node"},
+			childCreate: makeChild,
+		}, nil
+	})
+
+	res, err := svc.Launch(ctx, LaunchParams{
+		Debugger:    "node",
+		Mode:        "source",
+		Path:        "/tmp/app.js",
+		Breakpoints: []BreakpointSpec{{File: "/tmp/app.js", Line: 4}},
+	})
+	if err != nil {
+		t.Fatalf("delegated Launch: %v", err)
+	}
+	if res.TopFrame == nil || res.TopFrame.Name != "childMain" {
+		t.Fatalf("expected delegated stop on childMain, got %+v", res)
+	}
+	if r.ParentID(res.SessionID) == 0 {
+		t.Fatalf("expected delegated child session %d to have a parent", res.SessionID)
+	}
+	if _, err := svc.Restart(ctx, RestartParams{SessionID: FlexInt(res.SessionID)}); err == nil || !strings.Contains(err.Error(), "delegated") {
+		t.Fatalf("expected clear error restarting delegated child session, got %v", err)
+	}
+	if _, err := svc.Stop(ctx, StopParams{SessionID: FlexInt(res.SessionID)}); err != nil {
+		t.Fatalf("Stop delegated child: %v", err)
+	}
+	if remaining := svc.ListSessions(); len(remaining) != 0 {
+		t.Fatalf("expected parent bootstrap session cleaned up, remaining=%+v", remaining)
+	}
+}

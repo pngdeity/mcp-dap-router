@@ -278,8 +278,8 @@ func parseEnvFlags(entries []string) (map[string]string, error) {
 func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("launch", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
-	debugger := fs.String("debugger", "gdb", "debugger: gdb, delve, bash, or dotnet")
-	mode := fs.String("mode", "binary", "launch mode: binary or source")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, bash, or dotnet")
+	mode := fs.String("mode", "binary", "launch mode: binary, source, or module")
 	path := fs.String("path", "", "program path (.dll for dotnet)")
 	cwdFlag := fs.String("cwd", "", "working directory for target (defaults to caller cwd)")
 	var envFlags stringSliceFlag
@@ -291,7 +291,11 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	stopEntry := fs.Bool("stop-on-entry", false, "stop at program entry")
 	full := fs.Bool("full", false, "return full context on stop")
 	gdbPath := fs.String("gdb", "", "path to gdb executable")
+	lldbPath := fs.String("lldb", "", "path to lldb-dap executable")
 	delvePath := fs.String("delve", "", "path to dlv executable")
+	pythonPath := fs.String("python", "", "path to python interpreter with debugpy")
+	jsDebugPath := fs.String("js-debug", "", "path to vscode-js-debug dapDebugServer.js")
+	nodePath := fs.String("node", "", "path to node executable")
 	port := fs.String("port", "", "loopback port for delve DAP")
 	bashBinary := fs.String("bash-binary", "", "path to shell-debug-adapter executable")
 	bashAdapter := fs.String("bash-adapter", "", "path to vscode-bash-debug out/bashDebug.js")
@@ -337,7 +341,11 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		StopOnEntry:     *stopEntry,
 		FullContext:     *full,
 		GDBPath:         *gdbPath,
+		LLDBPath:        *lldbPath,
 		DelvePath:       *delvePath,
+		PythonPath:      *pythonPath,
+		JSDebugPath:     *jsDebugPath,
+		NodePath:        *nodePath,
 		Port:            *port,
 		BashBinaryPath:  *bashBinary,
 		BashAdapterPath: *bashAdapter,
@@ -352,7 +360,7 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("attach", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
-	debugger := fs.String("debugger", "gdb", "debugger: gdb, delve, or dotnet")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, or dotnet")
 	pid := fs.Int("pid", 0, "process ID")
 	host := fs.String("host", "", "remote debug server host")
 	port := fs.String("port", "", "remote debug server port")
@@ -361,7 +369,11 @@ func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	stopEntry := fs.Bool("stop-on-entry", false, "stop immediately after attach")
 	full := fs.Bool("full", false, "return full context on stop")
 	gdbPath := fs.String("gdb", "", "path to gdb executable")
+	lldbPath := fs.String("lldb", "", "path to lldb-dap executable")
 	delvePath := fs.String("delve", "", "path to dlv executable")
+	pythonPath := fs.String("python", "", "path to python interpreter with debugpy")
+	jsDebugPath := fs.String("js-debug", "", "path to vscode-js-debug dapDebugServer.js")
+	nodePath := fs.String("node", "", "path to node executable")
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
 	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
@@ -386,7 +398,11 @@ func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		StopOnEntry:    *stopEntry,
 		FullContext:    *full,
 		GDBPath:        *gdbPath,
+		LLDBPath:       *lldbPath,
 		DelvePath:      *delvePath,
+		PythonPath:     *pythonPath,
+		JSDebugPath:    *jsDebugPath,
+		NodePath:       *nodePath,
 		NetCoreDbgPath: *netcoredbg,
 	}, &res)
 	if err != nil {
@@ -398,9 +414,10 @@ func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) err
 func cmdCore(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("core", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
-	debugger := fs.String("debugger", "gdb", "debugger: gdb or delve")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, or delve")
 	coreFile := fs.String("core", "", "core dump file path")
 	path := fs.String("path", "", "optional executable path")
+	lldbPath := fs.String("lldb", "", "path to lldb-dap executable")
 	full := fs.Bool("full", false, "return full context on stop")
 	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
@@ -419,6 +436,7 @@ func cmdCore(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		Debugger:     *debugger,
 		CoreFilePath: resolveClientPath(cwd, *coreFile),
 		Path:         resolveClientPath(cwd, *path),
+		LLDBPath:     *lldbPath,
 		FullContext:  *full,
 	}, &res)
 	if err != nil {

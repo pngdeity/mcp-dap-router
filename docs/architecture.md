@@ -122,6 +122,14 @@ Unsupported reverse requests receive a clean `success: false` response.
 router (and inherited by MCP `ServerSession` ownership checks), inherits the
 parent's tracked breakpoints, and emits a `child_session_started` event.
 
+Adapters whose child sessions connect back to an adapter-managed TCP socket
+(`debugpy`, `vscode-js-debug`) implement the optional `ChildBackendProvider`
+interface. Coordinator adapters whose target execution happens solely on the
+spawned child session (`vscode-js-debug`) also implement `DelegatingBackend`:
+`Launch` returns the child session directly, `Restart` reports that delegated
+sessions must be stopped and relaunched, and `Stop` tears down the parent
+bootstrap process once its last child session exits.
+
 ## Environment and remote attach
 
 `LaunchParams.Env` applies per-session environment overrides across all

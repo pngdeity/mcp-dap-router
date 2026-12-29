@@ -37,14 +37,31 @@ jobs:
           cache: true
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gdb
+          sudo apt-get install -y --no-install-recommends gdb lldb python3-venv
+          which lldb-dap || ln -sf "$(command -v lldb-dap-21 lldb-dap-20 lldb-dap-19 lldb-dap-18 2>/dev/null | head -n1)" /usr/local/bin/lldb-dap
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "10.0.x"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       - name: Install Delve v1.28.0
         run: |
           go install github.com/go-delve/delve/cmd/dlv@v1.28.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Install debugpy 1.8.23
+        run: |
+          mkdir -p bin
+          python3 -m venv bin/debugpy-venv
+          bin/debugpy-venv/bin/pip install --no-cache-dir debugpy==1.8.23
+      - name: Fetch and verify vscode-js-debug v1.151.0
+        run: |
+          mkdir -p bin
+          curl -fsSL -o /tmp/js-debug-dap.tar.gz \
+            https://github.com/microsoft/vscode-js-debug/releases/download/v1.151.0/js-debug-dap-v1.151.0.tar.gz
+          echo "e106f4b93e28240a6d02587709c9b243b866f0fa4a2db3fc44d6e7f69bef27d4  /tmp/js-debug-dap.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/js-debug-dap.tar.gz -C bin
+          rm -f /tmp/js-debug-dap.tar.gz
       - name: Fetch and verify netcoredbg 3.2.0-1092
         run: |
           mkdir -p bin

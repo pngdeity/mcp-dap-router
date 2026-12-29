@@ -37,19 +37,8 @@ func ResolveNetCoreDbgPath(explicit string) (string, error) {
 	if p, err := exec.LookPath("netcoredbg"); err == nil {
 		return p, nil
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		dir := cwd
-		for {
-			cand := filepath.Join(dir, "bin", "netcoredbg", "netcoredbg")
-			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
-				return cand, nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
+	if cand, ok := walkUpForFile("bin", "netcoredbg", "netcoredbg"); ok {
+		return cand, nil
 	}
 	return "", fmt.Errorf("adapter: netcoredbg not found; set netcoredbgPath, NETCOREDBG_PATH, install on PATH, or fetch into bin/netcoredbg/")
 }

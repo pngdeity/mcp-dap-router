@@ -1,6 +1,6 @@
 ---
 name: dapctl
-description: Interactive, multi-session polyglot debugging (.NET/C#, C/C++/GDB, Go/Delve, Bash) using the verified mcp-dap-router daemon via the zero-context-tax dapctl CLI.
+description: Interactive, multi-session polyglot debugging (.NET/C#, C/C++/GDB & LLDB, Go/Delve, Python/debugpy, Node.js/TypeScript, Bash) using mcp-dap-router via the zero-context-tax dapctl CLI.
 ---
 
 # `dapctl` — interactive DAP debugging

@@ -54,7 +54,10 @@ type LaunchParams struct {
 	StopOnEntry     bool              `json:"stopOnEntry,omitempty"`
 	FullContext     bool              `json:"fullContext,omitempty"`
 	GDBPath         string            `json:"gdbPath,omitempty"`
+	LLDBPath        string            `json:"lldbPath,omitempty"`
 	DelvePath       string            `json:"delvePath,omitempty"`
+	PythonPath      string            `json:"pythonPath,omitempty"`
+	JSDebugPath     string            `json:"jsDebugPath,omitempty"`
 	Port            string            `json:"port,omitempty"`
 	BashBinaryPath  string            `json:"bashBinaryPath,omitempty"`
 	BashAdapterPath string            `json:"bashAdapterPath,omitempty"`
@@ -73,7 +76,11 @@ type AttachParams struct {
 	StopOnEntry    bool             `json:"stopOnEntry,omitempty"`
 	FullContext    bool             `json:"fullContext,omitempty"`
 	GDBPath        string           `json:"gdbPath,omitempty"`
+	LLDBPath       string           `json:"lldbPath,omitempty"`
 	DelvePath      string           `json:"delvePath,omitempty"`
+	PythonPath     string           `json:"pythonPath,omitempty"`
+	JSDebugPath    string           `json:"jsDebugPath,omitempty"`
+	NodePath       string           `json:"nodePath,omitempty"`
 	Port           string           `json:"port,omitempty"`
 	NetCoreDbgPath string           `json:"netcoredbgPath,omitempty"`
 }
@@ -86,6 +93,7 @@ type CoreParams struct {
 	ProcessID    FlexInt `json:"processId,omitempty"`
 	FullContext  bool    `json:"fullContext,omitempty"`
 	GDBPath      string  `json:"gdbPath,omitempty"`
+	LLDBPath     string  `json:"lldbPath,omitempty"`
 	DelvePath    string  `json:"delvePath,omitempty"`
 }
 
@@ -625,6 +633,12 @@ type sessionMeta struct {
 	explicitStopOnEntry bool
 	lineBPs             map[string][]BreakpointSpec
 	funcBPs             []BreakpointSpec
+	childProvider       adapter.ChildBackendProvider
+	delegatesToChild    bool
+	delegatedFrom       core.ServerID
+	initialStopCursor   uint64
+	initialEpoch        core.Epoch
+	initialAdapterID    string
 }
 
 // BackendConfig carries resolved backend options into a BackendFactory.
@@ -637,7 +651,10 @@ type BackendConfig struct {
 	Host            string
 	RemoteTarget    string
 	GDBPath         string
+	LLDBPath        string
 	DelvePath       string
+	PythonPath      string
+	JSDebugPath     string
 	Port            string
 	BashBinaryPath  string
 	BashAdapterPath string
@@ -679,7 +696,67 @@ func New(r *router.Router, factory BackendFactory) *Service {
 // Router returns the underlying Router for event subscription or inspection.
 func (s *Service) Router() *router.Router { return s.router }
 
-// DefaultBackendFactory constructs GDB, Delve, or Bash backends.
+func resolveRemoteTarget(cfg BackendConfig) string {
+	if cfg.RemoteTarget != "" {
+		return cfg.RemoteTarget
+	}
+	if cfg.Mode == "attach" && cfg.ProcessID <= 0 && cfg.Port != "" {
+		host := cfg.Host
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		return net.JoinHostPort(host, cfg.Port)
+	}
+	return ""
+}
+
+func newGDBBackend(cfg BackendConfig) (adapter.Backend, error) {
+	gdbPath := cfg.GDBPath
+	if gdbPath == "" {
+		var err error
+		gdbPath, err = exec.LookPath("gdb")
+		if err != nil {
+			return nil, fmt.Errorf("GDB not found in PATH; install GDB 14+ or specify gdbPath")
+		}
+	}
+	var sysroot string
+	if runtime.GOOS == "linux" && (cfg.Mode == "attach" || cfg.Mode == "core") && cfg.ProcessID > 0 {
+		sysroot = fmt.Sprintf("/proc/%d/root", cfg.ProcessID)
+	}
+	return &adapter.GDBBackend{
+		GDBPath: gdbPath,
+		Sysroot: sysroot,
+		Cwd:     cfg.Cwd,
+		Env:     cfg.Env,
+		Target:  resolveRemoteTarget(cfg),
+	}, nil
+}
+
+func newJSDebugBackend(cfg BackendConfig) (adapter.Backend, error) {
+	var remoteAddr string
+	var inspectPort int
+	if cfg.Mode == "attach" && cfg.ProcessID <= 0 {
+		remoteAddr = cfg.RemoteTarget
+		if remoteAddr == "" && cfg.Port != "" {
+			p, err := strconv.Atoi(cfg.Port)
+			if err != nil || p <= 0 || p > 65535 {
+				return nil, fmt.Errorf("invalid inspector port %q", cfg.Port)
+			}
+			inspectPort = p
+		}
+	}
+	return &adapter.JSDebugBackend{
+		JSDebugPath: cfg.JSDebugPath,
+		NodePath:    cfg.NodePath,
+		Cwd:         cfg.Cwd,
+		Env:         cfg.Env,
+		InspectHost: cfg.Host,
+		InspectPort: inspectPort,
+		RemoteAddr:  remoteAddr,
+	}, nil
+}
+
+// DefaultBackendFactory constructs GDB, LLDB, Delve, Python, Node/TS, Bash, or .NET backends.
 func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 	name := strings.ToLower(strings.TrimSpace(cfg.Debugger))
 	if name == "" {
@@ -687,49 +764,31 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 	}
 	switch name {
 	case "gdb":
-		gdbPath := cfg.GDBPath
-		if gdbPath == "" {
-			var err error
-			gdbPath, err = exec.LookPath("gdb")
-			if err != nil {
-				return nil, fmt.Errorf("GDB not found in PATH; install GDB 14+ or specify gdbPath")
-			}
-		}
-		var sysroot string
-		if runtime.GOOS == "linux" && (cfg.Mode == "attach" || cfg.Mode == "core") && cfg.ProcessID > 0 {
-			sysroot = fmt.Sprintf("/proc/%d/root", cfg.ProcessID)
-		}
-		target := cfg.RemoteTarget
-		if target == "" && cfg.Mode == "attach" && cfg.ProcessID <= 0 && cfg.Port != "" {
-			host := cfg.Host
-			if host == "" {
-				host = "127.0.0.1"
-			}
-			target = net.JoinHostPort(host, cfg.Port)
-		}
-		return &adapter.GDBBackend{
-			GDBPath: gdbPath,
-			Sysroot: sysroot,
-			Cwd:     cfg.Cwd,
-			Env:     cfg.Env,
-			Target:  target,
+		return newGDBBackend(cfg)
+	case "lldb", "lldb-dap":
+		return &adapter.LLDBBackend{
+			LLDBPath: cfg.LLDBPath,
+			Cwd:      cfg.Cwd,
+			Env:      cfg.Env,
+			Target:   resolveRemoteTarget(cfg),
 		}, nil
 	case "delve", "dlv":
-		remoteAddr := cfg.RemoteTarget
-		if remoteAddr == "" && cfg.Mode == "attach" && cfg.ProcessID <= 0 && cfg.Port != "" {
-			host := cfg.Host
-			if host == "" {
-				host = "127.0.0.1"
-			}
-			remoteAddr = net.JoinHostPort(host, cfg.Port)
-		}
 		return &adapter.DelveBackend{
 			DelvePath:  cfg.DelvePath,
 			Port:       cfg.Port,
 			Cwd:        cfg.Cwd,
 			Env:        cfg.Env,
-			RemoteAddr: remoteAddr,
+			RemoteAddr: resolveRemoteTarget(cfg),
 		}, nil
+	case "python", "debugpy", "py":
+		return &adapter.DebugpyBackend{
+			PythonPath: cfg.PythonPath,
+			Cwd:        cfg.Cwd,
+			Env:        cfg.Env,
+			RemoteAddr: resolveRemoteTarget(cfg),
+		}, nil
+	case "node", "js", "javascript", "ts", "typescript", "js-debug", "pwa-node":
+		return newJSDebugBackend(cfg)
 	case "bash", "sh":
 		return &adapter.BashBackend{
 			BinaryPath:  cfg.BashBinaryPath,
@@ -745,7 +804,7 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 			Env:            cfg.Env,
 		}, nil
 	default:
-		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, delve, bash, or dotnet)", cfg.Debugger)
+		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, lldb, delve, python, node, bash, or dotnet)", cfg.Debugger)
 	}
 }
 
@@ -797,7 +856,10 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 		Cwd:             p.Cwd,
 		Env:             p.Env,
 		GDBPath:         p.GDBPath,
+		LLDBPath:        p.LLDBPath,
 		DelvePath:       p.DelvePath,
+		PythonPath:      p.PythonPath,
+		JSDebugPath:     p.JSDebugPath,
 		Port:            p.Port,
 		BashBinaryPath:  p.BashBinaryPath,
 		BashAdapterPath: p.BashAdapterPath,
@@ -832,7 +894,11 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 		Host:           strings.TrimSpace(p.Host),
 		RemoteTarget:   strings.TrimSpace(p.Target),
 		GDBPath:        p.GDBPath,
+		LLDBPath:       p.LLDBPath,
 		DelvePath:      p.DelvePath,
+		PythonPath:     p.PythonPath,
+		JSDebugPath:    p.JSDebugPath,
+		NodePath:       p.NodePath,
 		Port:           portStr,
 		NetCoreDbgPath: p.NetCoreDbgPath,
 	}
@@ -860,6 +926,7 @@ func (s *Service) Core(ctx context.Context, p CoreParams) (*StopResult, error) {
 		Mode:      "core",
 		ProcessID: p.ProcessID.Int(),
 		GDBPath:   p.GDBPath,
+		LLDBPath:  p.LLDBPath,
 		DelvePath: p.DelvePath,
 	}
 	b, err := s.factory(bCfg)
@@ -896,6 +963,11 @@ func (s *Service) startSession(
 		}
 	}()
 
+	childProvider, _ := b.(adapter.ChildBackendProvider)
+	var delegatesToChild bool
+	if db, ok := b.(adapter.DelegatingBackend); ok {
+		delegatesToChild = db.DelegatesToChild()
+	}
 	s.mu.Lock()
 	s.meta[sid] = &sessionMeta{
 		mode:                mode,
@@ -905,6 +977,8 @@ func (s *Service) startSession(
 		launchArgs:          launchArgs,
 		explicitStopOnEntry: explicitStopOnEntry,
 		lineBPs:             make(map[string][]BreakpointSpec),
+		childProvider:       childProvider,
+		delegatesToChild:    delegatesToChild,
 	}
 	s.mu.Unlock()
 
@@ -913,7 +987,9 @@ func (s *Service) startSession(
 		return nil, err
 	}
 	cleanup = false
-	res.AdapterID = b.AdapterID()
+	if res.AdapterID == "" {
+		res.AdapterID = b.AdapterID()
+	}
 	return res, nil
 }
 
@@ -927,6 +1003,17 @@ func (s *Service) handshakeSession(
 	bps []BreakpointSpec,
 	explicitStopOnEntry, fullContext bool,
 ) (*StopResult, error) {
+	var delegatesToChild bool
+	if db, ok := b.(adapter.DelegatingBackend); ok {
+		delegatesToChild = db.DelegatesToChild()
+	}
+	var subID uint64
+	var evCh <-chan router.RouterEvent
+	if delegatesToChild {
+		subID, evCh = s.router.Subscribe()
+		defer s.router.Unsubscribe(subID)
+	}
+
 	initCursor, err := s.router.EventCursor(sid)
 	if err != nil {
 		return nil, err
@@ -976,7 +1063,7 @@ func (s *Service) handshakeSession(
 		if _, err := s.router.Call(ctx, sid, launchCmd, launchArgs); err != nil {
 			return nil, fmt.Errorf("%s: %w", launchCmd, err)
 		}
-	} else {
+	} else if !delegatesToChild {
 		if lerr := <-launchDone; lerr != nil {
 			return nil, fmt.Errorf("%s: %w", launchCmd, lerr)
 		}
@@ -985,25 +1072,90 @@ func (s *Service) handshakeSession(
 	_ = s.router.MarkLive(sid)
 
 	expectStop := explicitStopOnEntry || len(bps) == 0
+	if delegatesToChild {
+		return s.awaitDelegatedChildStop(ctx, sid, mode, bps, explicitStopOnEntry, fullContext, expectStop, evCh, launchDone)
+	}
+
 	res, err := s.waitForInitialStop(ctx, sid, epoch, b.AdapterID(), mode, stopCursor, fullContext, expectStop)
 	if err != nil {
 		return nil, fmt.Errorf("waiting for stop: %w", err)
 	}
+	res, err = s.continuePastInitialEntry(ctx, sid, mode, res, bps, explicitStopOnEntry, fullContext)
+	if err != nil {
+		return nil, err
+	}
+	res.AdapterID = b.AdapterID()
+	return res, nil
+}
 
-	// If initial stop was entry/attach and user provided breakpoints without
-	// explicitly asking to stop on entry, automatically continue to the first breakpoint.
+func (s *Service) continuePastInitialEntry(
+	ctx context.Context,
+	sid core.ServerID,
+	mode string,
+	res *StopResult,
+	bps []BreakpointSpec,
+	explicitStopOnEntry, fullContext bool,
+) (*StopResult, error) {
 	if !res.Terminated && len(bps) > 0 && !explicitStopOnEntry &&
 		(res.Reason == "entry" || (mode == "attach" && res.Reason == "attach")) {
-		res, err = s.Continue(ctx, ContinueParams{
+		return s.Continue(ctx, ContinueParams{
 			SessionID:   FlexInt(sid),
 			ThreadID:    FlexInt(res.ThreadID),
 			FullContext: fullContext,
 		})
-		if err != nil {
-			return nil, err
+	}
+	return res, nil
+}
+
+func (s *Service) awaitDelegatedChildStop(
+	ctx context.Context,
+	parentSID core.ServerID,
+	mode string,
+	bps []BreakpointSpec,
+	explicitStopOnEntry, fullContext, expectStop bool,
+	evCh <-chan router.RouterEvent,
+	launchDone <-chan error,
+) (*StopResult, error) {
+	var childSID core.ServerID
+	for childSID == 0 {
+		select {
+		case lerr := <-launchDone:
+			launchDone = nil
+			if lerr != nil {
+				return nil, fmt.Errorf("parent launch failed: %w", lerr)
+			}
+		case ev, ok := <-evCh:
+			if !ok {
+				return nil, fmt.Errorf("router event stream closed waiting for child session of %d", parentSID)
+			}
+			if ev.Event == "child_session_started" && ev.ParentID == parentSID {
+				childSID = ev.ServerID
+			}
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for delegated child session of %d: %w", parentSID, ctx.Err())
 		}
 	}
-	res.AdapterID = b.AdapterID()
+	s.mu.Lock()
+	cm := s.meta[childSID]
+	var childCursor uint64
+	var childEpoch core.Epoch
+	var childAdapterID string
+	if cm != nil {
+		childCursor = cm.initialStopCursor
+		childEpoch = cm.initialEpoch
+		childAdapterID = cm.initialAdapterID
+	}
+	s.mu.Unlock()
+
+	res, err := s.waitForInitialStop(ctx, childSID, childEpoch, childAdapterID, mode, childCursor, fullContext, expectStop)
+	if err != nil {
+		return nil, fmt.Errorf("waiting for delegated child stop: %w", err)
+	}
+	res, err = s.continuePastInitialEntry(ctx, childSID, mode, res, bps, explicitStopOnEntry, fullContext)
+	if err != nil {
+		return nil, err
+	}
+	res.AdapterID = childAdapterID
 	return res, nil
 }
 
@@ -1025,6 +1177,7 @@ func (s *Service) Restart(ctx context.Context, p RestartParams) (*StopResult, er
 		return nil, fmt.Errorf("%w: %d", core.ErrUnknownServer, sid)
 	}
 	mode := m.mode
+	delegatedFrom := m.delegatedFrom
 	bCfg := m.backendCfg
 	launchCmd := m.launchCmd
 	launchArgs := m.launchArgs
@@ -1036,6 +1189,9 @@ func (s *Service) Restart(ctx context.Context, p RestartParams) (*StopResult, er
 	savedBPs = append(savedBPs, m.funcBPs...)
 	s.mu.Unlock()
 
+	if delegatedFrom != 0 {
+		return nil, fmt.Errorf("restart is not supported on delegated child session %d; stop and relaunch", sid)
+	}
 	if mode == "attach" || mode == "core" {
 		return nil, fmt.Errorf("restart is only supported for launched sessions (session %d is %s)", sid, mode)
 	}
@@ -1075,6 +1231,8 @@ func (s *Service) spawnChildSession(ctx context.Context, parentID core.ServerID,
 	}
 	childCfg := pm.backendCfg
 	childCfg.Mode = launchCmd
+	parentProvider := pm.childProvider
+	parentDelegates := pm.delegatesToChild
 	var inheritedBPs []BreakpointSpec
 	for _, specs := range pm.lineBPs {
 		inheritedBPs = append(inheritedBPs, specs...)
@@ -1082,11 +1240,19 @@ func (s *Service) spawnChildSession(ctx context.Context, parentID core.ServerID,
 	inheritedBPs = append(inheritedBPs, pm.funcBPs...)
 	s.mu.Unlock()
 
-	childBackend, err := s.factory(childCfg)
+	var (
+		childBackend adapter.Backend
+		err          error
+	)
+	if parentProvider != nil {
+		childBackend, err = parentProvider.ChildBackend(cfg)
+	} else {
+		childBackend, err = s.factory(childCfg)
+	}
 	if err != nil {
 		return err
 	}
-	childSID, _, err := s.router.Spawn(ctx, childBackend, s.stderr)
+	childSID, childEpoch, err := s.router.Spawn(ctx, childBackend, s.stderr)
 	if err != nil {
 		return err
 	}
@@ -1103,13 +1269,21 @@ func (s *Service) spawnChildSession(ctx context.Context, parentID core.ServerID,
 	if err := s.router.SetParent(childSID, parentID); err != nil {
 		return err
 	}
+	var delegatedFrom core.ServerID
+	if parentDelegates {
+		delegatedFrom = parentID
+	}
 	s.mu.Lock()
 	s.meta[childSID] = &sessionMeta{
-		mode:       launchCmd,
-		backendCfg: childCfg,
-		launchCmd:  launchCmd,
-		launchArgs: cfg,
-		lineBPs:    make(map[string][]BreakpointSpec),
+		mode:             launchCmd,
+		backendCfg:       childCfg,
+		launchCmd:        launchCmd,
+		launchArgs:       cfg,
+		lineBPs:          make(map[string][]BreakpointSpec),
+		childProvider:    parentProvider,
+		delegatedFrom:    delegatedFrom,
+		initialEpoch:     childEpoch,
+		initialAdapterID: childBackend.AdapterID(),
 	}
 	s.mu.Unlock()
 
@@ -1135,6 +1309,16 @@ func (s *Service) spawnChildSession(ctx context.Context, parentID core.ServerID,
 		return err
 	}
 	_ = s.router.SetCapabilities(childSID, caps)
+
+	childStopCursor, err := s.router.EventCursor(childSID)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if cm := s.meta[childSID]; cm != nil {
+		cm.initialStopCursor = childStopCursor
+	}
+	s.mu.Unlock()
 
 	launchDone, err := s.beginLaunchAndAwaitInit(ctx, childSID, initCursor, launchCmd, cfg, childBackend.LaunchAfterConfiguration())
 	if err != nil {
@@ -2588,8 +2772,28 @@ func (s *Service) Stop(ctx context.Context, p StopParams) (string, error) {
 		return "", err
 	}
 	s.mu.Lock()
+	var delegatedFrom core.ServerID
+	if m := s.meta[sid]; m != nil {
+		delegatedFrom = m.delegatedFrom
+	}
 	delete(s.meta, sid)
 	s.mu.Unlock()
+
+	if delegatedFrom != 0 {
+		hasSibling := false
+		for _, info := range s.router.ListSessions() {
+			if info.ParentID == delegatedFrom {
+				hasSibling = true
+				break
+			}
+		}
+		if !hasSibling {
+			_ = s.router.Stop(ctx, delegatedFrom, p.Detach)
+			s.mu.Lock()
+			delete(s.meta, delegatedFrom)
+			s.mu.Unlock()
+		}
+	}
 	if p.Detach {
 		return fmt.Sprintf("Detached session %d", sid), nil
 	}

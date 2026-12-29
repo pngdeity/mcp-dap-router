@@ -11,6 +11,13 @@
 
 ### Added
 
+- LLDB (`lldb-dap`), Python (`debugpy`), and Node.js/TypeScript
+  (`vscode-js-debug`) backends with optional `ChildBackendProvider` and
+  `DelegatingBackend` adapter contracts, live E2E tests (including LLDB
+  watchpoints/disassembly, `debugpy` subprocess `startDebugging` and remote
+  `debugpy.listen` attach, `js-debug` delegated sessions and VLQ source maps,
+  and polyglot Node+Python isolation), and CI installation in
+  `.github/workflows/go.yml`.
 - Non-blocking DAP reverse-request handling in `dapwire` and `router` (with
   clean `success: false` rejection for unsupported requests such as
   `runInTerminal`), plus `startDebugging` child-session spawning with
