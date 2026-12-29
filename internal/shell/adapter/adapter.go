@@ -88,6 +88,7 @@ type GDBBackend struct {
 
 var _ Backend = (*GDBBackend)(nil)
 
+// Spawn launches GDB in native DAP mode over stdio.
 func (g *GDBBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWriteCloser, error) {
 	gdbPath := g.GDBPath
 	if gdbPath == "" {
@@ -102,7 +103,9 @@ func (g *GDBBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWriteC
 		args = append([]string{"-iex", "set debug dap-log-file " + g.ToolLogPath}, args...)
 	}
 	g.majorVer = detectGDBMajorVersion(ctx, gdbPath)
-	cmd := exec.Command(gdbPath, args...)
+	// #nosec G204 -- gdbPath and args are user-configured debugger launch parameters.
+	// Use context.Background() so the child lifetime is owned by Close(), not the RPC timeout.
+	cmd := exec.CommandContext(context.Background(), gdbPath, args...)
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -130,6 +133,7 @@ func (g *GDBBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWriteC
 	return p, nil
 }
 
+// Close terminates the spawned GDB process idempotently.
 func (g *GDBBackend) Close() error {
 	g.mu.Lock()
 	p := g.stream
@@ -141,7 +145,8 @@ func (g *GDBBackend) Close() error {
 	return p.Close()
 }
 
-func (g *GDBBackend) AdapterID() string { return "gdb" }
+// AdapterID returns the DAP adapter identifier for GDB.
+func (*GDBBackend) AdapterID() string { return "gdb" }
 
 // LaunchAfterConfiguration is true only for GDB 14/15, where configurationDone
 // runs immediately. GDB 16+ (including GDB 18) defers launch until
@@ -150,7 +155,8 @@ func (g *GDBBackend) LaunchAfterConfiguration() bool {
 	return g.majorVer > 0 && g.majorVer < 16
 }
 
-func (g *GDBBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
+// LaunchArgs constructs GDB DAP launch arguments.
+func (*GDBBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
 	if mode == "source" {
 		return nil, fmt.Errorf("adapter: GDB does not support 'source' mode; compile with -g -O0 and use 'binary'")
 	}
@@ -172,9 +178,11 @@ func (g *GDBBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, prog
 	return args, nil
 }
 
-func (g *GDBBackend) CoreRequestType() string { return "attach" }
+// CoreRequestType returns the DAP request command used to load core dumps in GDB.
+func (*GDBBackend) CoreRequestType() string { return "attach" }
 
-func (g *GDBBackend) CoreArgs(programPath, coreFilePath string) (map[string]any, error) {
+// CoreArgs constructs GDB DAP attach arguments for a core dump.
+func (*GDBBackend) CoreArgs(programPath, coreFilePath string) (map[string]any, error) {
 	args := map[string]any{"coreFile": coreFilePath}
 	if programPath != "" {
 		args["program"] = programPath
@@ -182,7 +190,8 @@ func (g *GDBBackend) CoreArgs(programPath, coreFilePath string) (map[string]any,
 	return args, nil
 }
 
-func (g *GDBBackend) AttachArgs(processID int, programPath string, _ bool) (map[string]any, error) {
+// AttachArgs constructs GDB DAP attach arguments for a live process ID.
+func (*GDBBackend) AttachArgs(processID int, programPath string, _ bool) (map[string]any, error) {
 	args := map[string]any{"pid": processID}
 	if programPath != "" {
 		args["program"] = programPath
@@ -221,7 +230,7 @@ func prepareGDBLog(path string) error {
 		return fmt.Errorf("GDB log path must be absolute")
 	}
 	for _, c := range path {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("/._-", c)) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && !strings.ContainsRune("/._-", c) {
 			return fmt.Errorf("GDB log path contains unsupported characters")
 		}
 	}
@@ -246,6 +255,7 @@ type DelveBackend struct {
 
 var _ Backend = (*DelveBackend)(nil)
 
+// Spawn launches Delve in DAP mode on a loopback TCP port.
 func (b *DelveBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWriteCloser, error) {
 	listen, err := delveListenAddress(b.Port)
 	if err != nil {
@@ -258,7 +268,9 @@ func (b *DelveBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWrit
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	cmd := exec.Command(dlvPath, "dap", "--listen", listen)
+	// #nosec G204 -- dlvPath and listen are user-configured loopback debugger parameters.
+	// Use context.Background() so the child lifetime is owned by Close(), not the RPC timeout.
+	cmd := exec.CommandContext(context.Background(), dlvPath, "dap", "--listen", listen)
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -340,6 +352,7 @@ func (b *DelveBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWrit
 	return p, nil
 }
 
+// Close closes the Delve connection and terminates the process idempotently.
 func (b *DelveBackend) Close() error {
 	b.mu.Lock()
 	p := b.stream
@@ -351,11 +364,17 @@ func (b *DelveBackend) Close() error {
 	return p.Close()
 }
 
-func (b *DelveBackend) AdapterID() string              { return "go" }
-func (b *DelveBackend) LaunchAfterConfiguration() bool { return false }
-func (b *DelveBackend) CoreRequestType() string        { return "launch" }
+// AdapterID returns the DAP adapter identifier for Delve.
+func (*DelveBackend) AdapterID() string { return "go" }
 
-func (b *DelveBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
+// LaunchAfterConfiguration reports whether Delve expects launch after configurationDone.
+func (*DelveBackend) LaunchAfterConfiguration() bool { return false }
+
+// CoreRequestType returns the DAP request command used to load core dumps in Delve.
+func (*DelveBackend) CoreRequestType() string { return "launch" }
+
+// LaunchArgs constructs Delve DAP launch arguments.
+func (*DelveBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
 	var dlvMode string
 	switch mode {
 	case "source":
@@ -377,7 +396,8 @@ func (b *DelveBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pr
 	return args, nil
 }
 
-func (b *DelveBackend) CoreArgs(programPath, coreFilePath string) (map[string]any, error) {
+// CoreArgs constructs Delve DAP launch arguments for a core dump.
+func (*DelveBackend) CoreArgs(programPath, coreFilePath string) (map[string]any, error) {
 	return map[string]any{
 		"request":      "launch",
 		"mode":         "core",
@@ -386,7 +406,8 @@ func (b *DelveBackend) CoreArgs(programPath, coreFilePath string) (map[string]an
 	}, nil
 }
 
-func (b *DelveBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
+// AttachArgs constructs Delve DAP attach arguments for a live process ID.
+func (*DelveBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
 	args := map[string]any{
 		"request":     "attach",
 		"mode":        "local",
@@ -436,11 +457,13 @@ type BashBackend struct {
 
 var _ Backend = (*BashBackend)(nil)
 
+// Spawn launches the configured Bash debug adapter over stdio.
 func (b *BashBackend) Spawn(_ context.Context, stderr io.Writer) (io.ReadWriteCloser, error) {
 	var cmd *exec.Cmd
 	switch {
 	case b.BinaryPath != "":
-		cmd = exec.Command(b.BinaryPath)
+		// #nosec G204 -- BinaryPath is a user-configured bash debug adapter binary.
+		cmd = exec.CommandContext(context.Background(), b.BinaryPath)
 	case b.AdapterPath != "":
 		info, err := os.Stat(b.AdapterPath)
 		if err != nil || info.IsDir() {
@@ -450,7 +473,8 @@ func (b *BashBackend) Spawn(_ context.Context, stderr io.Writer) (io.ReadWriteCl
 		if nodePath == "" {
 			nodePath = "node"
 		}
-		cmd = exec.Command(nodePath, b.AdapterPath)
+		// #nosec G204 -- nodePath and AdapterPath are user-configured bash debug adapter parameters.
+		cmd = exec.CommandContext(context.Background(), nodePath, b.AdapterPath)
 	default:
 		return nil, fmt.Errorf("adapter: bash backend requires BinaryPath (shell-debug-adapter) or AdapterPath (vscode-bash-debug)")
 	}
@@ -479,6 +503,7 @@ func (b *BashBackend) Spawn(_ context.Context, stderr io.Writer) (io.ReadWriteCl
 	return p, nil
 }
 
+// Close terminates the spawned Bash debug adapter idempotently.
 func (b *BashBackend) Close() error {
 	b.mu.Lock()
 	p := b.stream
@@ -490,10 +515,16 @@ func (b *BashBackend) Close() error {
 	return p.Close()
 }
 
-func (b *BashBackend) AdapterID() string              { return "bashdb" }
-func (b *BashBackend) LaunchAfterConfiguration() bool { return false }
-func (b *BashBackend) CoreRequestType() string        { return "launch" }
+// AdapterID returns the DAP adapter identifier for Bash.
+func (*BashBackend) AdapterID() string { return "bashdb" }
 
+// LaunchAfterConfiguration reports whether Bash expects launch after configurationDone.
+func (*BashBackend) LaunchAfterConfiguration() bool { return false }
+
+// CoreRequestType returns the DAP request command used for Bash.
+func (*BashBackend) CoreRequestType() string { return "launch" }
+
+// LaunchArgs constructs DAP launch arguments for the configured Bash adapter.
 func (b *BashBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
 	if mode != "source" && mode != "binary" {
 		return nil, fmt.Errorf("adapter: unsupported launch mode for bash: %s", mode)
@@ -543,11 +574,13 @@ func (b *BashBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pro
 	return args, nil
 }
 
-func (b *BashBackend) CoreArgs(_, _ string) (map[string]any, error) {
+// CoreArgs reports that the Bash backend does not support core dump debugging.
+func (*BashBackend) CoreArgs(_, _ string) (map[string]any, error) {
 	return nil, fmt.Errorf("adapter: bash backend does not support core dump debugging")
 }
 
-func (b *BashBackend) AttachArgs(_ int, _ string, _ bool) (map[string]any, error) {
+// AttachArgs reports that the Bash backend does not support attach mode.
+func (*BashBackend) AttachArgs(_ int, _ string, _ bool) (map[string]any, error) {
 	return nil, fmt.Errorf("adapter: bash backend does not support attach mode")
 }
 
@@ -563,6 +596,7 @@ type PipeBackend struct {
 
 var _ Backend = (*PipeBackend)(nil)
 
+// Spawn returns the underlying in-memory ReadWriteCloser.
 func (p *PipeBackend) Spawn(_ context.Context, _ io.Writer) (io.ReadWriteCloser, error) {
 	if p.RWC == nil {
 		return nil, fmt.Errorf("adapter: PipeBackend has nil RWC")
@@ -570,6 +604,7 @@ func (p *PipeBackend) Spawn(_ context.Context, _ io.Writer) (io.ReadWriteCloser,
 	return p.RWC, nil
 }
 
+// Close invokes OnClose (if set) and closes the underlying ReadWriteCloser once.
 func (p *PipeBackend) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -589,6 +624,7 @@ func (p *PipeBackend) Close() error {
 	return nil
 }
 
+// AdapterID returns the configured adapter ID or "pipe".
 func (p *PipeBackend) AdapterID() string {
 	if p.ID != "" {
 		return p.ID
@@ -596,10 +632,14 @@ func (p *PipeBackend) AdapterID() string {
 	return "pipe"
 }
 
+// LaunchAfterConfiguration returns LaunchAfterCfg.
 func (p *PipeBackend) LaunchAfterConfiguration() bool { return p.LaunchAfterCfg }
-func (p *PipeBackend) CoreRequestType() string        { return "launch" }
 
-func (p *PipeBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
+// CoreRequestType returns the DAP request command used for core dump requests.
+func (*PipeBackend) CoreRequestType() string { return "launch" }
+
+// LaunchArgs constructs generic launch arguments for test adapters.
+func (*PipeBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
 	return map[string]any{
 		"mode":        mode,
 		"program":     programPath,
@@ -608,7 +648,8 @@ func (p *PipeBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pro
 	}, nil
 }
 
-func (p *PipeBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
+// AttachArgs constructs generic attach arguments for test adapters.
+func (*PipeBackend) AttachArgs(processID int, programPath string, stopOnEntry bool) (map[string]any, error) {
 	return map[string]any{
 		"pid":         processID,
 		"program":     programPath,
@@ -616,7 +657,8 @@ func (p *PipeBackend) AttachArgs(processID int, programPath string, stopOnEntry 
 	}, nil
 }
 
-func (p *PipeBackend) CoreArgs(programPath, coreFilePath string) (map[string]any, error) {
+// CoreArgs constructs generic core dump arguments for test adapters.
+func (*PipeBackend) CoreArgs(programPath, coreFilePath string) (map[string]any, error) {
 	return map[string]any{
 		"program":  programPath,
 		"coreFile": coreFilePath,

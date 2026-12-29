@@ -66,23 +66,23 @@ func refName(ref string) string {
 
 // disc returns the single-value discriminator property of a def, merging its
 // allOf chain. Request defs carry {"command": {"enum": ["initialize"]}}.
-func disc(d *def) (field, value, target string) {
+func disc(d *def) (field, value string) {
 	for _, part := range d.AllOf {
 		if part.Ref != "" {
 			continue
 		}
 		for k, v := range part.Properties {
 			if len(v.Enum) == 1 && (k == "command" || k == "event") {
-				return k, v.Enum[0], ""
+				return k, v.Enum[0]
 			}
 		}
 	}
 	for k, v := range d.Properties {
 		if len(v.Enum) == 1 && (k == "command" || k == "event") {
-			return k, v.Enum[0], ""
+			return k, v.Enum[0]
 		}
 	}
-	return "", "", ""
+	return "", ""
 }
 
 func main() {
@@ -108,7 +108,7 @@ func main() {
 	seen := map[string]bool{}
 
 	for n, d := range s.Definitions {
-		f, v, _ := disc(d)
+		f, v := disc(d)
 		if f == "" || seen[v] {
 			continue
 		}
@@ -135,30 +135,30 @@ func main() {
 	b.WriteString("// Command identifies a DAP request's `command` field.\n")
 	b.WriteString("type Command string\n\nconst (\n")
 	for _, r := range reqs {
-		b.WriteString(fmt.Sprintf("\tCommand%s Command = %q\n", r.constName, r.value))
+		fmt.Fprintf(&b, "\tCommand%s Command = %q\n", r.constName, r.value)
 	}
 	b.WriteString(")\n\n")
 
 	b.WriteString("// EventName identifies a DAP event's `event` field.\n")
 	b.WriteString("type EventName string\n\nconst (\n")
 	for _, r := range evs {
-		b.WriteString(fmt.Sprintf("\tEventName%s EventName = %q\n", r.constName, r.value))
+		fmt.Fprintf(&b, "\tEventName%s EventName = %q\n", r.constName, r.value)
 	}
 	b.WriteString(")\n\n")
 
 	// CommandCount / EventNameCount are what the exhaustiveness test asserts on.
-	b.WriteString(fmt.Sprintf("// CommandCount is the number of distinct DAP requests in 1.71.0.\nconst CommandCount = %d\n\n", len(reqs)))
-	b.WriteString(fmt.Sprintf("// EventNameCount is the number of distinct DAP events in 1.71.0.\nconst EventNameCount = %d\n\n", len(evs)))
+	fmt.Fprintf(&b, "// CommandCount is the number of distinct DAP requests in 1.71.0.\nconst CommandCount = %d\n\n", len(reqs))
+	fmt.Fprintf(&b, "// EventNameCount is the number of distinct DAP events in 1.71.0.\nconst EventNameCount = %d\n\n", len(evs))
 
 	b.WriteString("// AllCommands lists every DAP request command, in schema order.\nvar AllCommands = []Command{\n")
 	for _, r := range reqs {
-		b.WriteString(fmt.Sprintf("\tCommand%s,\n", r.constName))
+		fmt.Fprintf(&b, "\tCommand%s,\n", r.constName)
 	}
 	b.WriteString("}\n\n")
 
 	b.WriteString("// AllEventNames lists every DAP event name, in schema order.\nvar AllEventNames = []EventName{\n")
 	for _, r := range evs {
-		b.WriteString(fmt.Sprintf("\tEventName%s,\n", r.constName))
+		fmt.Fprintf(&b, "\tEventName%s,\n", r.constName)
 	}
 	b.WriteString("}\n\n")
 
@@ -169,9 +169,9 @@ func main() {
 	b.WriteString("func NewCommandArguments(cmd Command) any {\n\tswitch cmd {\n")
 	for _, r := range reqs {
 		if argName, ok := argTypeOf(s.Definitions[r.goType]); ok {
-			b.WriteString(fmt.Sprintf("\tcase Command%s:\n\t\treturn &%s{}\n", r.constName, argName))
+			fmt.Fprintf(&b, "\tcase Command%s:\n\t\treturn &%s{}\n", r.constName, argName)
 		} else {
-			b.WriteString(fmt.Sprintf("\tcase Command%s:\n\t\treturn nil\n", r.constName))
+			fmt.Fprintf(&b, "\tcase Command%s:\n\t\treturn nil\n", r.constName)
 		}
 	}
 	b.WriteString("\t}\n\treturn nil\n}\n\n")
@@ -181,23 +181,28 @@ func main() {
 	b.WriteString("func NewEventBody(ev EventName) any {\n\tswitch ev {\n")
 	for _, r := range evs {
 		if bodyName, ok := bodyTypeOf(s.Definitions[r.goType]); ok {
-			b.WriteString(fmt.Sprintf("\tcase EventName%s:\n\t\treturn &%s{}\n", r.constName, bodyName))
+			fmt.Fprintf(&b, "\tcase EventName%s:\n\t\treturn &%s{}\n", r.constName, bodyName)
 		} else {
-			b.WriteString(fmt.Sprintf("\tcase EventName%s:\n\t\treturn nil\n", r.constName))
+			fmt.Fprintf(&b, "\tcase EventName%s:\n\t\treturn nil\n", r.constName)
 		}
 	}
 	b.WriteString("\t}\n\treturn nil\n}\n")
 
 	formatted, err := format.Source([]byte(b.String()))
 	if err != nil {
-		os.WriteFile("/tmp/opencode/dap-dispatch-broken.go", []byte(b.String()), 0o644)
-		log.Fatalf("gofmt failed (raw output at /tmp/opencode/dap-dispatch-broken.go): %v", err)
+		tmp, terr := os.CreateTemp("", "dap-dispatch-broken-*.go")
+		if terr == nil {
+			_, _ = tmp.WriteString(b.String())
+			_ = tmp.Close()
+			log.Fatalf("gofmt failed (raw output at %s): %v", tmp.Name(), err)
+		}
+		log.Fatalf("gofmt failed: %v", err)
 	}
-	if err := os.MkdirAll(*out, 0o755); err != nil {
+	if err := os.MkdirAll(*out, 0o750); err != nil {
 		log.Fatalf("mkdir: %v", err)
 	}
 	dst := filepath.Join(*out, "dispatch.gen.go")
-	if err := os.WriteFile(dst, formatted, 0o644); err != nil {
+	if err := os.WriteFile(dst, formatted, 0o600); err != nil {
 		log.Fatalf("write: %v", err)
 	}
 	log.Printf("wrote %s (%d commands, %d events)", dst, len(reqs), len(evs))
@@ -231,9 +236,6 @@ func argTypeOf(d *def) (string, bool) {
 	}
 	return "", false
 }
-
-// partRefName is a best-effort recovery of the definition's own name.
-var currentName string
 
 // bodyTypeOf finds the concrete *Body type an event def points at.
 func bodyTypeOf(d *def) (string, bool) {

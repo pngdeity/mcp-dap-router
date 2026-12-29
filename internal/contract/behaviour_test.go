@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"errors"
 	"math"
 	"testing"
 
@@ -122,19 +123,5 @@ func TestProvedBehavioursAreReal(t *testing.T) {
 
 // errorsIs is a tiny local wrapper so the imports stay obvious at the use site.
 func errorsIs(err, target error) bool {
-	type is interface{ Is(error) bool }
-	for e := err; e != nil; {
-		if e == target {
-			return true
-		}
-		if w, ok := e.(is); ok && w.Is(target) {
-			return true
-		}
-		u, ok := e.(interface{ Unwrap() error })
-		if !ok {
-			return false
-		}
-		e = u.Unwrap()
-	}
-	return false
+	return errors.Is(err, target)
 }

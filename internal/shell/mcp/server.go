@@ -145,7 +145,7 @@ func (s *Server) Run(ctx context.Context, baseTransport mcp.Transport) error {
 	if err != nil {
 		return err
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	subID, ch := s.svc.Router().Subscribe()
 	defer s.svc.Router().Unsubscribe(subID)

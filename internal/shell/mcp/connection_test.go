@@ -140,7 +140,11 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 	if len(res.Content) == 0 {
 		t.Fatal("expected content in debug_sessions result")
 	}
-	txt := res.Content[0].(*mcp.TextContent).Text
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected TextContent, got %T", res.Content[0])
+	}
+	txt := tc.Text
 	if !strings.Contains(txt, "No active sessions") {
 		t.Fatalf("unexpected debug_sessions output: %q", txt)
 	}

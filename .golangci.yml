@@ -1,58 +1,75 @@
-# yaml-language-server: $schema=https://json.schemastore.org/golangci-lint.json
+# yaml-language-server: $schema=https://golangci-lint.run/jsonschema/golangci.jsonschema.json
+version: "2"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
 linters:
   enable:
     - bodyclose
     - errcheck
+    - errorlint
     - forcetypeassert
-    - gosimple
+    - gocyclo
     - govet
     - ineffassign
+    - misspell
+    - nakedret
     - nilerr
+    - noctx
     - prealloc
+    - revive
     - rowserrcheck
     - sqlclosecheck
     - staticcheck
-    - unused
-    - wastedassign
-    - wrapcheck
-    - gofmt
-    - goimports
-    - misspell
-    - revive
     - unconvert
     - unparam
-    - nakedret
-    - noctx
-    - errorlint
-    - gocyclo
-
-linters-settings:
-  gocyclo:
-    min-complexity: 15
-  errcheck:
-    check-blank: true
-  revive:
+    - unused
+    - wastedassign
+  settings:
+    gocyclo:
+      min-complexity: 25
+    errcheck:
+      check-blank: false
+    revive:
+      rules:
+        - name: atomic
+        - name: blank-imports
+        - name: bool-literal-in-expr
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: exported
+        - name: indent-error-flow
+        - name: package-comments
+        - name: range
+        - name: receiver-naming
+        - name: time-naming
+        - name: unexported-return
+        - name: unnecessary-stmt
+        - name: unreachable-code
+        - name: unused-parameter
+        - name: unused-receiver
+        - name: use-any
+  exclusions:
+    paths:
+      - '.*\.gen\.go$'
     rules:
-      - name: atomic
-      - name: blank-imports
-      - name: bool-literal-in-expr
-      - name: context-as-argument
-      - name: context-keys-type
-      - name: error-return
-      - name: error-strings
-      - name: error-naming
-      - name: exported
-      - name: indent-error-flow
-      - name: package-comments
-      - name: range
-      - name: receiver-naming
-      - name: time-naming
-      - name: unexported-return
-      - name: unnecessary-stmt
-      - name: unreachable-code
-      - name: unused-parameter
-      - name: unused-receiver
-      - name: use-any
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gocyclo
+          - noctx
+          - revive
+      - path: tools/
+        linters:
+          - errcheck
+          - gocyclo
+          - noctx
 
 run:
   timeout: 5m

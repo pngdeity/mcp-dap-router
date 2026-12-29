@@ -270,14 +270,6 @@ func fieldName(s string) string {
 	return name
 }
 
-func mustJSON(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		log.Fatalf("marshal: %v", err)
-	}
-	return string(b)
-}
-
 // flatten walks the allOf chain and merges properties, so InitializeRequest
 // carries both the Request base fields and its own `command`.
 //
@@ -344,32 +336,7 @@ func flatten(d *def, s *schema) (props map[string]*prop, required []string, enum
 			required = append(required, r)
 		}
 	}
-	if props == nil {
-		props = map[string]*prop{}
-	}
 	return props, required, enums
-}
-
-func constValue(d *def) (field string, value string, ok bool) {
-	for _, part := range d.AllOf {
-		if part.Ref != "" {
-			continue
-		}
-		for k, v := range part.Properties {
-			if len(v.Enum) == 1 {
-				return k, v.Enum[0], true
-			}
-		}
-	}
-	return "", "", false
-}
-
-type emitted struct {
-	name   string
-	body   string
-	kind   string // "Request", "Response", "Event"
-	constF string
-	constV string
 }
 
 func main() {
@@ -410,18 +377,18 @@ func main() {
 		// open maps so Delve/GDB/Bash-specific keys round-trip without loss.
 		if n == "LaunchRequestArguments" || n == "AttachRequestArguments" {
 			tn := toGo(n)
-			body.WriteString(fmt.Sprintf("// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description))))
-			body.WriteString(fmt.Sprintf("type %s map[string]any\n\n", tn))
+			fmt.Fprintf(&body, "// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description)))
+			fmt.Fprintf(&body, "type %s map[string]any\n\n", tn)
 			emittedCount++
 			continue
 		}
 		// Top-level enum defs become a named string type with constants.
 		if len(d.Enum) > 0 && !isRequestResponseEvent(n) {
 			tn := toGo(n)
-			body.WriteString(fmt.Sprintf("// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description))))
-			body.WriteString(fmt.Sprintf("type %s string\n\nconst (\n", tn))
+			fmt.Fprintf(&body, "// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description)))
+			fmt.Fprintf(&body, "type %s string\n\nconst (\n", tn)
 			for _, val := range d.Enum {
-				body.WriteString(fmt.Sprintf("\t%s%s %s = %q\n", tn, fieldName(val), tn, val))
+				fmt.Fprintf(&body, "\t%s%s %s = %q\n", tn, fieldName(val), tn, val)
 			}
 			body.WriteString(")\n\n")
 			emittedCount++
@@ -431,8 +398,8 @@ func main() {
 		if len(props) == 0 {
 			// e.g. ConfigurationDoneArguments, which is an empty object.
 			tn := toGo(n)
-			body.WriteString(fmt.Sprintf("// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description))))
-			body.WriteString(fmt.Sprintf("type %s struct{}\n\n", tn))
+			fmt.Fprintf(&body, "// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description)))
+			fmt.Fprintf(&body, "type %s struct{}\n\n", tn)
 			emittedCount++
 			continue
 		}
@@ -478,10 +445,10 @@ func main() {
 		sort.Strings(enumKeys)
 		for _, k := range enumKeys {
 			tn := enumNames[k]
-			body.WriteString(fmt.Sprintf("// %s enumerates the DAP values for the %q property.\n", tn, k))
-			body.WriteString(fmt.Sprintf("type %s string\n\nconst (\n", tn))
+			fmt.Fprintf(&body, "// %s enumerates the DAP values for the %q property.\n", tn, k)
+			fmt.Fprintf(&body, "type %s string\n\nconst (\n", tn)
 			for _, val := range enums[k] {
-				body.WriteString(fmt.Sprintf("\t%s%s %s = %q\n", tn, fieldName(val), tn, val))
+				fmt.Fprintf(&body, "\t%s%s %s = %q\n", tn, fieldName(val), tn, val)
 			}
 			body.WriteString(")\n\n")
 		}
@@ -490,8 +457,8 @@ func main() {
 		if desc == "" {
 			desc = n + " is a DAP " + strings.TrimSuffix(n, "") + " message."
 		}
-		body.WriteString(fmt.Sprintf("// %s: %s\n", tn, oneLine(desc)))
-		body.WriteString(fmt.Sprintf("type %s struct {\n", tn))
+		fmt.Fprintf(&body, "// %s: %s\n", tn, oneLine(desc))
+		fmt.Fprintf(&body, "type %s struct {\n", tn)
 		for _, k := range keys {
 			v := props[k]
 			gt := goType(v)
@@ -504,8 +471,8 @@ func main() {
 			if gt == "map[string]any" {
 				needMap = true
 			}
-			body.WriteString(fmt.Sprintf("\t// %s\n", oneLine(strings.TrimSpace(v.Description))))
-			body.WriteString(fmt.Sprintf("\t%s %s %s\n", fieldName(k), gt, "`json:\""+jsonTag(k, req[k])+"\""+"`"))
+			fmt.Fprintf(&body, "\t// %s\n", oneLine(strings.TrimSpace(v.Description)))
+			fmt.Fprintf(&body, "\t%s %s %s\n", fieldName(k), gt, "`json:\""+jsonTag(k, req[k])+"\""+"`")
 		}
 		body.WriteString("}\n\n")
 		emittedCount++
@@ -514,14 +481,19 @@ func main() {
 
 	formatted, err := format.Source([]byte(body.String()))
 	if err != nil {
-		os.WriteFile("/tmp/opencode/dap-types-broken.go", []byte(body.String()), 0o644)
-		log.Fatalf("gofmt failed (raw output at /tmp/opencode/dap-types-broken.go): %v", err)
+		tmp, terr := os.CreateTemp("", "dap-types-broken-*.go")
+		if terr == nil {
+			_, _ = tmp.WriteString(body.String())
+			_ = tmp.Close()
+			log.Fatalf("gofmt failed (raw output at %s): %v", tmp.Name(), err)
+		}
+		log.Fatalf("gofmt failed: %v", err)
 	}
-	if err := os.MkdirAll(*out, 0o755); err != nil {
+	if err := os.MkdirAll(*out, 0o750); err != nil {
 		log.Fatalf("mkdir: %v", err)
 	}
 	dst := filepath.Join(*out, "types.gen.go")
-	if err := os.WriteFile(dst, formatted, 0o644); err != nil {
+	if err := os.WriteFile(dst, formatted, 0o600); err != nil {
 		log.Fatalf("write: %v", err)
 	}
 	log.Printf("wrote %s (%d types, %d definitions total)", dst, emittedCount, len(s.Definitions))

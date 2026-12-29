@@ -137,7 +137,7 @@ func violatedTLC(invariant string) Expectation {
 
 // checks builds the table. It is a function rather than a variable so that the
 // jar path and root are resolved at call time.
-func checks(root, jar string) []Check {
+func checks(_, jar string) []Check {
 	// Tier 0: the Go tree builds and its tests pass.
 	tier0 := []Check{
 		{
@@ -231,6 +231,7 @@ func run(root string, c Check) outcome {
 		return outcome{check: c, status: "SKIP", detail: c.Skip}
 	}
 
+	// #nosec G204 -- commands are statically constructed by the verification driver.
 	cmd := exec.Command(c.Argv[0], c.Argv[1:]...)
 	cmd.Dir = filepath.Join(root, c.Dir)
 	cmd.Env = append(os.Environ(), c.Env...)
@@ -266,7 +267,7 @@ func run(root string, c Check) outcome {
 
 	detail := ""
 	if c.Expect.Detail != nil {
-		if m := c.Expect.Detail.FindStringSubmatch(text); m != nil && len(m) > 1 {
+		if m := c.Expect.Detail.FindStringSubmatch(text); len(m) > 1 {
 			detail = m[1]
 		}
 	}

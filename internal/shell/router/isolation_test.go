@@ -12,11 +12,10 @@ import (
 	"github.com/pngdeity/mcp-dap-router/internal/shell/dapwire"
 )
 
-func startEchoFakeAdapter(t *testing.T, id string) (net.Conn, *dapwire.Conn, chan struct{}) {
+func startEchoFakeAdapter(t *testing.T, id string) (net.Conn, *dapwire.Conn) {
 	t.Helper()
 	clientEnd, serverEnd := net.Pipe()
 	sc := dapwire.NewConn(serverEnd)
-	stop := make(chan struct{})
 	go func() {
 		defer sc.Close()
 		seq := int32(1)
@@ -24,11 +23,6 @@ func startEchoFakeAdapter(t *testing.T, id string) (net.Conn, *dapwire.Conn, cha
 			env, _, err := sc.ReadEnvelope()
 			if err != nil {
 				return
-			}
-			select {
-			case <-stop:
-				return
-			default:
 			}
 			seq++
 			var body any
@@ -48,15 +42,15 @@ func startEchoFakeAdapter(t *testing.T, id string) (net.Conn, *dapwire.Conn, cha
 			}
 		}
 	}()
-	return clientEnd, sc, stop
+	return clientEnd, sc
 }
 
 func TestCrossServerIsolationAndStaleEpochs(t *testing.T) {
 	r := New()
 	defer r.CloseAll(context.Background())
 
-	aConn, aServer, _ := startEchoFakeAdapter(t, "A")
-	bConn, _, _ := startEchoFakeAdapter(t, "B")
+	aConn, aServer := startEchoFakeAdapter(t, "A")
+	bConn, _ := startEchoFakeAdapter(t, "B")
 
 	sidA, epochA1, err := r.Spawn(context.Background(), &adapter.PipeBackend{RWC: aConn, ID: "adapterA"}, nil)
 	if err != nil {

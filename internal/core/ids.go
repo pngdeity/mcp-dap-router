@@ -62,9 +62,13 @@ type Epoch uint32
 type IDKind uint8
 
 const (
+	// KindThread identifies a DAP threadId.
 	KindThread IDKind = iota
+	// KindFrame identifies a DAP frameId.
 	KindFrame
+	// KindVariable identifies a DAP variablesReference.
 	KindVariable
+	// KindBreakpoint identifies a DAP breakpoint id.
 	KindBreakpoint
 )
 

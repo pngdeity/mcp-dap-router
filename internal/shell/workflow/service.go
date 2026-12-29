@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -427,6 +428,14 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 	}
 }
 
+func toServerID(id FlexInt) (core.ServerID, error) {
+	n := id.Int64()
+	if n <= 0 || n > math.MaxUint16 {
+		return 0, fmt.Errorf("invalid sessionId %d (must be 1..%d)", n, math.MaxUint16)
+	}
+	return core.ServerID(n), nil
+}
+
 func withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok {
 		return ctx, func() {}
@@ -591,31 +600,8 @@ func (s *Service) startSession(
 	}
 
 	// Configure initial breakpoints grouped by file.
-	byFile := make(map[string][]int)
-	var funcs []string
-	for _, bp := range bps {
-		if bp.Function != "" {
-			funcs = append(funcs, bp.Function)
-		} else if bp.File != "" && bp.Line.Int() > 0 {
-			byFile[bp.File] = append(byFile[bp.File], bp.Line.Int())
-		}
-	}
-	for file, lines := range byFile {
-		if _, err := s.SetBreakpoints(ctx, BreakpointParams{
-			SessionID: FlexInt(sid),
-			File:      file,
-			Lines:     lines,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if len(funcs) > 0 {
-		if _, err := s.SetBreakpoints(ctx, BreakpointParams{
-			SessionID: FlexInt(sid),
-			Functions: funcs,
-		}); err != nil {
-			return nil, err
-		}
+	if err := s.applyInitialBreakpoints(ctx, sid, bps); err != nil {
+		return nil, err
 	}
 
 	if caps.SupportsConfigurationDoneRequest == nil || *caps.SupportsConfigurationDoneRequest {
@@ -658,6 +644,94 @@ func (s *Service) startSession(
 	cleanup = false
 	res.AdapterID = b.AdapterID()
 	return res, nil
+}
+
+func (s *Service) applyInitialBreakpoints(ctx context.Context, sid core.ServerID, bps []BreakpointSpec) error {
+	byFile := make(map[string][]int)
+	var funcs []string
+	for _, bp := range bps {
+		if bp.Function != "" {
+			funcs = append(funcs, bp.Function)
+		} else if bp.File != "" && bp.Line.Int() > 0 {
+			byFile[bp.File] = append(byFile[bp.File], bp.Line.Int())
+		}
+	}
+	for file, lines := range byFile {
+		if _, err := s.SetBreakpoints(ctx, BreakpointParams{
+			SessionID: FlexInt(sid),
+			File:      file,
+			Lines:     lines,
+		}); err != nil {
+			return err
+		}
+	}
+	if len(funcs) > 0 {
+		if _, err := s.SetBreakpoints(ctx, BreakpointParams{
+			SessionID: FlexInt(sid),
+			Functions: funcs,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) fetchScopes(ctx context.Context, sid core.ServerID, targetDAPFrame core.DAPID) []ScopeView {
+	scResp, err := s.router.Call(ctx, sid, string(dap.CommandScopesRequest), map[string]any{
+		"frameId": int32(targetDAPFrame),
+	})
+	if err != nil {
+		return nil
+	}
+	scBody, derr := dapwire.DecodeBody[dap.ScopesResponseBody](scResp.Envelope)
+	if derr != nil {
+		return nil
+	}
+	var scopes []ScopeView
+	for _, sc := range scBody.Scopes {
+		scVID, verr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(sc.VariablesReference))
+		if verr != nil {
+			continue
+		}
+		sv := ScopeView{
+			Name:               sc.Name,
+			VariablesReference: scVID,
+		}
+		if sc.VariablesReference > 0 && !sc.Expensive {
+			sv.Variables = s.fetchVariables(ctx, sid, sc.VariablesReference)
+		}
+		scopes = append(scopes, sv)
+	}
+	return scopes
+}
+
+func (s *Service) fetchVariables(ctx context.Context, sid core.ServerID, varsRef int32) []VariableView {
+	vResp, err := s.router.Call(ctx, sid, string(dap.CommandVariablesRequest), map[string]any{
+		"variablesReference": varsRef,
+	})
+	if err != nil {
+		return nil
+	}
+	vBody, err := dapwire.DecodeBody[dap.VariablesResponseBody](vResp.Envelope)
+	if err != nil {
+		return nil
+	}
+	vars := make([]VariableView, 0, len(vBody.Variables))
+	for _, v := range vBody.Variables {
+		vv := VariableView{
+			Name:  v.Name,
+			Value: v.Value,
+			Type:  v.Type,
+			Hint:  formatVarHint(v.PresentationHint),
+		}
+		if v.VariablesReference > 0 {
+			if childVID, cerr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(v.VariablesReference)); cerr == nil {
+				vv.VariablesReference = childVID
+			}
+		}
+		vars = append(vars, vv)
+	}
+	return vars
 }
 
 func (s *Service) waitForStop(ctx context.Context, sid core.ServerID, epoch core.Epoch, adapterID string, cursor uint64, fullContext bool) (*StopResult, error) {
@@ -776,7 +850,10 @@ func (s *Service) resolveThread(ctx context.Context, sid core.ServerID, threadVI
 func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	info, err := s.router.Info(sid)
 	if err != nil {
 		return nil, err
@@ -855,49 +932,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 	}
 
 	if haveTarget {
-		scResp, err := s.router.Call(ctx, sid, string(dap.CommandScopesRequest), map[string]any{
-			"frameId": int32(targetDAPFrame),
-		})
-		if err == nil {
-			scBody, derr := dapwire.DecodeBody[dap.ScopesResponseBody](scResp.Envelope)
-			if derr == nil {
-				for _, sc := range scBody.Scopes {
-					scVID, verr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(sc.VariablesReference))
-					if verr != nil {
-						continue
-					}
-					sv := ScopeView{
-						Name:               sc.Name,
-						VariablesReference: scVID,
-					}
-					if sc.VariablesReference > 0 && !sc.Expensive {
-						vResp, verr := s.router.Call(ctx, sid, string(dap.CommandVariablesRequest), map[string]any{
-							"variablesReference": sc.VariablesReference,
-						})
-						if verr == nil {
-							vBody, vderr := dapwire.DecodeBody[dap.VariablesResponseBody](vResp.Envelope)
-							if vderr == nil {
-								for _, v := range vBody.Variables {
-									vv := VariableView{
-										Name:  v.Name,
-										Value: v.Value,
-										Type:  v.Type,
-										Hint:  formatVarHint(v.PresentationHint),
-									}
-									if v.VariablesReference > 0 {
-										if childVID, cerr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(v.VariablesReference)); cerr == nil {
-											vv.VariablesReference = childVID
-										}
-									}
-									sv.Variables = append(sv.Variables, vv)
-								}
-							}
-						}
-					}
-					res.Scopes = append(res.Scopes, sv)
-				}
-			}
-		}
+		res.Scopes = s.fetchScopes(ctx, sid, targetDAPFrame)
 	}
 	return res, nil
 }
@@ -906,7 +941,10 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 func (s *Service) Step(ctx context.Context, p StepParams) (*StopResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	info, err := s.router.Info(sid)
 	if err != nil {
 		return nil, err
@@ -941,7 +979,10 @@ func (s *Service) Step(ctx context.Context, p StepParams) (*StopResult, error) {
 func (s *Service) Continue(ctx context.Context, p ContinueParams) (*StopResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	info, err := s.router.Info(sid)
 	if err != nil {
 		return nil, err
@@ -965,7 +1006,10 @@ func (s *Service) Continue(ctx context.Context, p ContinueParams) (*StopResult, 
 func (s *Service) Pause(ctx context.Context, p PauseParams) (string, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return "", err
+	}
 	dapThread, vid, err := s.resolveThread(ctx, sid, core.VirtualID(p.ThreadID.Int64()))
 	if err != nil {
 		return "", err
@@ -980,7 +1024,10 @@ func (s *Service) Pause(ctx context.Context, p PauseParams) (string, error) {
 func (s *Service) Evaluate(ctx context.Context, p EvaluateParams) (*EvaluateResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	if p.Expression == "" {
 		return nil, fmt.Errorf("expression is required")
 	}
@@ -1031,7 +1078,10 @@ func (s *Service) Evaluate(ctx context.Context, p EvaluateParams) (*EvaluateResu
 func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*BreakpointsResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	out := &BreakpointsResult{SessionID: sid}
 
 	if p.File != "" {
@@ -1117,7 +1167,10 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 func (s *Service) SetVariable(ctx context.Context, p SetVariableParams) (*SetVariableResult, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
 	b, err := s.router.Resolve(core.VirtualID(p.VariablesReference.Int64()), core.KindVariable)
 	if err != nil {
 		return nil, err
@@ -1154,7 +1207,10 @@ func (s *Service) SetVariable(ctx context.Context, p SetVariableParams) (*SetVar
 func (s *Service) Info(ctx context.Context, p InfoParams) (string, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return "", err
+	}
 	switch p.Type {
 	case "threads", "":
 		resp, err := s.router.Call(ctx, sid, string(dap.CommandThreadsRequest), nil)
@@ -1232,7 +1288,10 @@ func (s *Service) Info(ctx context.Context, p InfoParams) (string, error) {
 
 // Stop terminates or detaches a session.
 func (s *Service) Stop(ctx context.Context, p StopParams) (string, error) {
-	sid := core.ServerID(p.SessionID.Int())
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return "", err
+	}
 	if err := s.router.Stop(ctx, sid, p.Detach); err != nil {
 		return "", err
 	}

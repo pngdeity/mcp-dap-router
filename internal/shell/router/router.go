@@ -23,11 +23,16 @@ import (
 type Phase string
 
 const (
-	PhaseInit        Phase = "init"
+	// PhaseInit indicates a server slot before spawn completes.
+	PhaseInit Phase = "init"
+	// PhaseConfiguring indicates an adapter is performing DAP initialization.
 	PhaseConfiguring Phase = "configuring"
-	PhaseLive        Phase = "live"
-	PhaseCrashed     Phase = "crashed"
-	PhaseStopped     Phase = "stopped"
+	// PhaseLive indicates an adapter is initialized and ready for debugging.
+	PhaseLive Phase = "live"
+	// PhaseCrashed indicates an adapter disconnected unexpectedly.
+	PhaseCrashed Phase = "crashed"
+	// PhaseStopped indicates a server has been cleanly stopped or detached.
+	PhaseStopped Phase = "stopped"
 )
 
 // ErrAdapterCrashed is returned to waiting requests when the adapter stream
@@ -50,6 +55,8 @@ type ResponseFrame struct {
 
 // RouterEvent is emitted to subscribers when a live adapter produces a DAP event.
 // DAP identifiers known to the router are translated into VirtualIDs.
+//
+//nolint:revive // kept as RouterEvent for clarity in cross-package event streams.
 type RouterEvent struct {
 	ServerID  core.ServerID   `json:"serverId"`
 	Epoch     core.Epoch      `json:"epoch"`
@@ -458,7 +465,7 @@ func (s *managedServer) handleReadFailure(err error) {
 	s.mu.Unlock()
 	close(prev)
 
-	failErr := fmt.Errorf("%w: %v", ErrAdapterCrashed, err)
+	failErr := fmt.Errorf("%w: %w", ErrAdapterCrashed, err)
 	s.pendingMu.Lock()
 	for seq, ch := range s.pending {
 		ch <- ResponseFrame{Err: failErr}

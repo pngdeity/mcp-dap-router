@@ -80,7 +80,9 @@ func (s *Server) Listen() error {
 		return err
 	}
 	_ = os.Remove(s.socketPath)
-	ln, err := net.Listen("unix", s.socketPath)
+	// Listen binds the Unix socket with mode 0600 (removing any stale socket file).
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", s.socketPath)
 	if err != nil {
 		return err
 	}
@@ -134,7 +136,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 			s.handleConn(ctx, c)
 		}(conn)
 	}
@@ -200,6 +202,18 @@ func decodeParams[T any](raw json.RawMessage) (T, error) {
 	return v, err
 }
 
+func rpcCall[P any, R any](ctx context.Context, raw json.RawMessage, fn func(context.Context, P) (R, error)) (any, *RPCError) {
+	p, err := decodeParams[P](raw)
+	if err != nil {
+		return nil, &RPCError{Code: -32602, Message: err.Error()}
+	}
+	res, err := fn(ctx, p)
+	if err != nil {
+		return nil, &RPCError{Code: -32000, Message: err.Error()}
+	}
+	return res, nil
+}
+
 func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, *RPCError) {
 	switch method {
 	case "ping":
@@ -209,95 +223,29 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 	case "sessions":
 		return s.svc.ListSessions(), nil
 	case "launch":
-		p, err := decodeParams[workflow.LaunchParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		res, err := s.svc.Launch(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return res, nil
+		return rpcCall(ctx, raw, s.svc.Launch)
 	case "attach":
-		p, err := decodeParams[workflow.AttachParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		res, err := s.svc.Attach(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return res, nil
+		return rpcCall(ctx, raw, s.svc.Attach)
 	case "context":
-		p, err := decodeParams[workflow.ContextParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		res, err := s.svc.Context(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return res, nil
+		return rpcCall(ctx, raw, s.svc.Context)
 	case "step":
-		p, err := decodeParams[workflow.StepParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		res, err := s.svc.Step(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return res, nil
+		return rpcCall(ctx, raw, s.svc.Step)
 	case "continue":
-		p, err := decodeParams[workflow.ContinueParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		res, err := s.svc.Continue(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return res, nil
+		return rpcCall(ctx, raw, s.svc.Continue)
 	case "pause":
-		p, err := decodeParams[workflow.PauseParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		msg, err := s.svc.Pause(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return map[string]string{"message": msg}, nil
+		return rpcCall(ctx, raw, func(c context.Context, p workflow.PauseParams) (map[string]string, error) {
+			msg, err := s.svc.Pause(c, p)
+			return map[string]string{"message": msg}, err
+		})
 	case "evaluate":
-		p, err := decodeParams[workflow.EvaluateParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		res, err := s.svc.Evaluate(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return res, nil
+		return rpcCall(ctx, raw, s.svc.Evaluate)
 	case "breakpoint":
-		p, err := decodeParams[workflow.BreakpointParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		res, err := s.svc.SetBreakpoints(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return res, nil
+		return rpcCall(ctx, raw, s.svc.SetBreakpoints)
 	case "stop":
-		p, err := decodeParams[workflow.StopParams](raw)
-		if err != nil {
-			return nil, &RPCError{Code: -32602, Message: err.Error()}
-		}
-		msg, err := s.svc.Stop(ctx, p)
-		if err != nil {
-			return nil, &RPCError{Code: -32000, Message: err.Error()}
-		}
-		return map[string]string{"message": msg}, nil
+		return rpcCall(ctx, raw, func(c context.Context, p workflow.StopParams) (map[string]string, error) {
+			msg, err := s.svc.Stop(c, p)
+			return map[string]string{"message": msg}, err
+		})
 	default:
 		return nil, &RPCError{Code: -32601, Message: fmt.Sprintf("unknown method %q", method)}
 	}
@@ -314,7 +262,7 @@ func Call(ctx context.Context, socketPath, method string, params, out any) error
 	if err != nil {
 		return fmt.Errorf("connect daemon %s: %w", socketPath, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	var rawParams json.RawMessage
 	if params != nil {
