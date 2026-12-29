@@ -141,33 +141,42 @@ int main(void) {
 		t.Fatalf("Disassemble failed: res=%+v err=%v", dis, err)
 	}
 
-	// Data watchpoint on &magic with explicit byte length.
-	// Note: LLVM 23.1.7 lldb-dap computes "0 bytes" when asAddress=true is set,
-	// whereas passing the pointer expression "&magic" with bytes=4 returns the
-	// exact 4-byte watchpoint range.
-	wpInfo, err := svc.DataBreakpointInfo(ctx, DataBreakpointInfoParams{
-		SessionID: sid,
-		Name:      "&magic",
-		FrameID:   &fvid,
-		Bytes:     4,
-	})
-	if err != nil || !wpInfo.Available || wpInfo.DataID == "" {
-		t.Fatalf("DataBreakpointInfo(&magic): %+v err=%v", wpInfo, err)
+	// Data watchpoint on &magic. Pass explicit byte length only when the adapter
+	// advertises supportsDataBreakpointBytes (LLVM 23.1.7 lldb-dap computes "0 bytes"
+	// with asAddress=true, while older Ubuntu lldb-dap omits supportsDataBreakpointBytes).
+	caps, err := r.Capabilities(res.SessionID)
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
 	}
-	if _, err := svc.SetDataBreakpoints(ctx, SetDataBreakpointsParams{
-		SessionID:   sid,
-		Breakpoints: []DataBreakpointSpec{{DataID: wpInfo.DataID, AccessType: "write"}},
-	}); err != nil {
-		t.Fatalf("SetDataBreakpoints(&magic): %v", err)
-	}
-	wpStop, err := svc.Continue(ctx, ContinueParams{SessionID: sid})
-	if err != nil || wpStop.Terminated || wpStop.TopFrame == nil {
-		t.Fatalf("expected watchpoint stop on magic mutation, got res=%+v err=%v", wpStop, err)
-	}
-	wpFrame := FlexInt(wpStop.TopFrame.ID)
-	afterMagic, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "magic", FrameID: &wpFrame})
-	if err != nil || (!strings.Contains(afterMagic.Result, "1432778632") && !strings.Contains(strings.ToLower(afterMagic.Result), "55667788")) {
-		t.Fatalf("expected magic == 0x55667788 after watchpoint stop, got res=%+v err=%v", afterMagic, err)
+	if boolCap(caps.SupportsDataBreakpoints) {
+		var watchBytes FlexInt
+		if boolCap(caps.SupportsDataBreakpointBytes) {
+			watchBytes = 4
+		}
+		wpInfo, err := svc.DataBreakpointInfo(ctx, DataBreakpointInfoParams{
+			SessionID: sid,
+			Name:      "&magic",
+			FrameID:   &fvid,
+			Bytes:     watchBytes,
+		})
+		if err != nil || !wpInfo.Available || wpInfo.DataID == "" {
+			t.Fatalf("DataBreakpointInfo(&magic): %+v err=%v", wpInfo, err)
+		}
+		if _, err := svc.SetDataBreakpoints(ctx, SetDataBreakpointsParams{
+			SessionID:   sid,
+			Breakpoints: []DataBreakpointSpec{{DataID: wpInfo.DataID, AccessType: "write"}},
+		}); err != nil {
+			t.Fatalf("SetDataBreakpoints(&magic): %v", err)
+		}
+		wpStop, err := svc.Continue(ctx, ContinueParams{SessionID: sid})
+		if err != nil || wpStop.Terminated || wpStop.TopFrame == nil {
+			t.Fatalf("expected watchpoint stop on magic mutation, got res=%+v err=%v", wpStop, err)
+		}
+		wpFrame := FlexInt(wpStop.TopFrame.ID)
+		afterMagic, err := svc.Evaluate(ctx, EvaluateParams{SessionID: sid, Expression: "magic", FrameID: &wpFrame})
+		if err != nil || (!strings.Contains(afterMagic.Result, "1432778632") && !strings.Contains(strings.ToLower(afterMagic.Result), "55667788")) {
+			t.Fatalf("expected magic == 0x55667788 after watchpoint stop, got res=%+v err=%v", afterMagic, err)
+		}
 	}
 
 	// Restart bumps epoch and invalidates pre-restart handles.

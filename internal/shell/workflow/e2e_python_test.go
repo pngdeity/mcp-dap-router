@@ -192,19 +192,22 @@ subprocess.run([sys.executable, ` + `"` + childSrc + `"` + `], check=True)
 	}()
 
 	var childSID core.ServerID
-	var childStopped bool
+	stoppedServers := make(map[core.ServerID]bool)
 	deadline := time.After(20 * time.Second)
-	for childSID == 0 || !childStopped {
+	for childSID == 0 || !stoppedServers[childSID] {
 		select {
 		case ev := <-evCh:
 			if ev.Event == "child_session_started" && ev.ParentID == parentSID {
 				childSID = ev.ServerID
 			}
-			if childSID != 0 && ev.ServerID == childSID && ev.Event == "stopped" {
-				childStopped = true
+			// Record stopped events regardless of arrival order because a fast
+			// child session can stop after configurationDone but before
+			// EmitChildStarted is broadcast.
+			if ev.Event == "stopped" {
+				stoppedServers[ev.ServerID] = true
 			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for debugpy subprocess child (childSID=%d stopped=%t)", childSID, childStopped)
+			t.Fatalf("timed out waiting for debugpy subprocess child (childSID=%d stopped=%t)", childSID, stoppedServers[childSID])
 		}
 	}
 
