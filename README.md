@@ -58,14 +58,17 @@ internal/contract/  Conformance bridge: embeds core.json and asserts internal/co
 internal/protocol/  Generated DAP 1.71.0 types (232 types) and dispatch tables
 internal/shell/
   dapwire/          Content-Length framing & typed envelope codec
-  adapter/          GDB (14+/16+/18+), Delve, Bash, and Pipe backends
+  adapter/          GDB (14+/16+/18+), Delve, Bash, .NET (netcoredbg), and Pipe backends
   router/           Atomic pending[seq] custody router & multi-server supervisor
   workflow/         Shared macro-operations, VirtualID mapping, FlexInt, formatting
-  mcp/              Thin MCP server with SerializedConn notifications/dap/event
-  daemon/           Unix-socket JSON-RPC 2.0 server & client for dapctl
+  mcp/              Thin MCP server (16 tools, 2 prompts) with SerializedConn notifications
+  daemon/           Unix-socket JSON-RPC 2.0 server, client, and auto-spawn helper
 cmd/mcp-dap-router/ Single binary: MCP stdio (default) or --daemon mode
 cmd/dapctl/         Thin CLI frontend driving the shared daemon socket
+skills/dapctl/      Zero-context-tax SKILL.md for shell-capable agents
 testdata/c/         Minimal C fixtures for real GDB single/multi-session E2E tests
+testdata/dotnet/    Minimal .NET 10 fixture for live netcoredbg & polyglot E2E tests
+testdata/bash/      Minimal Bash fixture for Bash workflow & live adapter tests
 tools/verify/       The verification driver
 tools/gen-dap-*     Schema-to-Go generators
 schema/             Pinned upstream schemas, with checksums
@@ -76,23 +79,35 @@ bin/                Vendored TLC and Apalache (git-ignored; see CONTRIBUTING.md)
 
 ### MCP stdio server (`mcp-dap-router`)
 
-Exposes 12 tools (`debug_launch`, `debug_attach`, `debug_sessions`,
+Exposes 16 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
 `debug_context`, `debug_step`, `debug_continue`, `debug_pause`,
 `debug_evaluate`, `debug_breakpoint`, `debug_set_variable`, `debug_info`,
-`debug_stop`), forwarding adapter events as `notifications/dap/event` through a
-write-serialized `mcp.Connection` wrapper.
+`debug_exception_breakpoints`, `debug_exception_info`, `debug_disassemble`,
+`debug_stop`) and 2 prompts (`debug-session`, `debug-polyglot`), forwarding
+adapter events as `notifications/dap/event` through a write-serialized
+`mcp.Connection` wrapper.
 
 ### Daemon + `dapctl` CLI
 
+`dapctl launch`, `attach`, and `core` automatically spawn the detached
+Unix-socket daemon (`0600`) when no socket is listening (opt out with
+`--no-autospawn`). See [`skills/dapctl/SKILL.md`](skills/dapctl/SKILL.md) for
+zero-context-tax agent usage.
+
 ```bash
-mcp-dap-router --daemon --socket /tmp/dapctl.sock   # or: dapctl daemon
+dapctl launch --debugger dotnet --mode binary --path ./app/MyApp.dll --break Program.cs:28 --full
 dapctl launch --debugger gdb --mode binary --path ./prog --break main.c:30
-dapctl context --session 1
-dapctl eval --session 1 --frame 3 --expr local.x
+dapctl sessions
+dapctl info --session 1 --type capabilities
+dapctl eval --session 1 --frame 3 --expr "sum * 2"
 dapctl step --session 1 --mode over
 dapctl stop --session 1
 dapctl shutdown
 ```
+
+Full subcommand set: `launch`, `attach`, `core`, `sessions`, `context`, `step`,
+`continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`,
+`exception-info`, `disassemble`, `stop`, `shutdown`, `daemon`.
 
 Every ID crossing either frontend boundary is a `core.VirtualID`. Stale handles
 from superseded epochs return `core.ErrStaleEpoch` distinctly from

@@ -35,6 +35,12 @@ curl -fsSL -o bin/tla2tools.jar \
 curl -fsSL -o /tmp/apalache.tgz \
   https://github.com/apalache-mc/apalache/releases/download/v0.62.2/apalache.tgz
 tar xzf /tmp/apalache.tgz -C bin && rm /tmp/apalache.tgz
+
+# netcoredbg (.NET / C# DAP adapter), optional for live .NET E2E tests
+curl -fsSL -o /tmp/netcoredbg-linux-amd64.tar.gz \
+  https://github.com/Samsung/netcoredbg/releases/download/3.2.0-1092/netcoredbg-linux-amd64.tar.gz
+# sha256: 080eb3b2d2152465f599d3b33d1ee6e747794e11cc0a3773ec689f5e5f2c5afa
+tar -xzf /tmp/netcoredbg-linux-amd64.tar.gz -C bin && rm /tmp/netcoredbg-linux-amd64.tar.gz
 ```
 
 Then verify what you got:

@@ -97,3 +97,13 @@ This is modelled in `spec/boundary` and is a genuine defect class, distinct
 from the router-level orphans the lifecycle model covers. In Tier 3 it is
 prevented by `internal/shell/router`'s explicit `pending[seq]` custody map
 (covered by `custody_test.go`).
+
+## Per-session capability gating
+
+Because a single router multiplexes heterogeneous adapters simultaneously (for
+example, GDB native DAP alongside `.NET` `netcoredbg`), toggling tools globally
+in MCP would corrupt the surface for other live sessions. Instead, optional
+operations (`SetExceptionBreakpoints`, `ExceptionInfo`, `Disassemble`) stay
+registered and gate per call against the target session's advertised
+`dap.Capabilities`. Callers can inspect a session's flags via
+`Info(type="capabilities")` (exposed as `debug_info` and `dapctl info`).
