@@ -217,8 +217,14 @@ func TestGDBAttachEndToEnd(t *testing.T) {
 	src := filepath.Join(tmp, "sleeper.c")
 	bin := filepath.Join(tmp, "sleeper")
 	code := `#include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 int marker = 77;
 int main(void) {
+#ifdef __linux__
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
     while (1) {
         usleep(10000);
     }

@@ -328,3 +328,98 @@ func TestWorkflowTrustBoundaryAndFastFailAndCore(t *testing.T) {
 		}
 	})
 }
+
+func TestAttachSynthesizesStopWhenAdapterOmitsStoppedEvent(t *testing.T) {
+	prevGrace := attachStopGrace
+	attachStopGrace = 50 * time.Millisecond
+	t.Cleanup(func() { attachStopGrace = prevGrace })
+
+	c1, c2 := net.Pipe()
+	sc := dapwire.NewConn(c2)
+	go func() {
+		defer sc.Close()
+		seq := int32(0)
+		next := func() int32 {
+			seq++
+			return seq
+		}
+		for {
+			env, _, err := sc.ReadEnvelope()
+			if err != nil {
+				return
+			}
+			switch env.Command {
+			case "initialize":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"supportsConfigurationDoneRequest": true,
+				})
+				_ = sc.WriteRaw(resp)
+				ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+				_ = sc.WriteRaw(ev)
+			case "attach":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+			case "configurationDone":
+				// Deliberately omit the initial `stopped` event (matches GDB 17.x attach quirk).
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+			case "threads":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"threads": []map[string]any{{"id": 1, "name": "main"}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "stackTrace":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"stackFrames": []map[string]any{{"id": 0, "name": "usleep", "line": 12, "column": 1}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "evaluate":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"result": "77",
+					"type":   "int",
+				})
+				_ = sc.WriteRaw(resp)
+			case "disconnect":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+				return
+			default:
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+			}
+		}
+	}()
+
+	r := router.New()
+	t.Cleanup(func() { r.CloseAll(context.Background()) })
+	svc := New(r, func(BackendConfig) (adapter.Backend, error) {
+		return &adapter.PipeBackend{RWC: c1, ID: "silent-attach"}, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	res, err := svc.Attach(ctx, AttachParams{
+		Debugger:    "gdb",
+		ProcessID:   FlexInt(12345),
+		Path:        "/tmp/sleeper",
+		StopOnEntry: true,
+	})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("Attach took too long: %v", time.Since(start))
+	}
+	if res.Reason != "attach" || res.ThreadID == 0 || res.TopFrame == nil || res.TopFrame.ID == 0 {
+		t.Fatalf("unexpected synthesized attach stop: %+v", res)
+	}
+	ev, err := svc.Evaluate(ctx, EvaluateParams{
+		SessionID:  FlexInt(res.SessionID),
+		Expression: "marker",
+	})
+	if err != nil || ev.Result != "77" {
+		t.Fatalf("Evaluate after silent attach: res=%+v err=%v", ev, err)
+	}
+}

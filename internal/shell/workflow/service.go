@@ -817,19 +817,20 @@ func (s *Service) handshakeSession(
 
 	if b.LaunchAfterConfiguration() {
 		if _, err := s.router.Call(ctx, sid, launchCmd, launchArgs); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", launchCmd, err)
 		}
 	} else {
 		if lerr := <-launchDone; lerr != nil {
-			return nil, lerr
+			return nil, fmt.Errorf("%s: %w", launchCmd, lerr)
 		}
 	}
 
 	_ = s.router.MarkLive(sid)
 
-	res, err := s.waitForStop(ctx, sid, epoch, b.AdapterID(), stopCursor, fullContext)
+	expectStop := explicitStopOnEntry || len(bps) == 0
+	res, err := s.waitForInitialStop(ctx, sid, epoch, b.AdapterID(), mode, stopCursor, fullContext, expectStop)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("waiting for stop: %w", err)
 	}
 
 	// If initial stop was entry/attach and user provided breakpoints without
@@ -1031,6 +1032,59 @@ func (s *Service) fetchVariables(ctx context.Context, sid core.ServerID, varsRef
 		vars = append(vars, vv)
 	}
 	return vars
+}
+
+var attachStopGrace = time.Second
+
+func (s *Service) waitForInitialStop(
+	ctx context.Context,
+	sid core.ServerID,
+	epoch core.Epoch,
+	adapterID, mode string,
+	cursor uint64,
+	fullContext, expectStop bool,
+) (*StopResult, error) {
+	if mode != "attach" || !expectStop {
+		return s.waitForStop(ctx, sid, epoch, adapterID, cursor, fullContext)
+	}
+	graceCtx, cancel := context.WithTimeout(ctx, attachStopGrace)
+	res, err := s.waitForStop(graceCtx, sid, epoch, adapterID, cursor, fullContext)
+	cancel()
+	if err == nil {
+		return res, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	// Some adapters (e.g., GNU GDB 17.x native DAP) attach and suspend the
+	// target without emitting an initial `stopped` event. Probe Context to
+	// confirm the inferior is already stopped before falling back to wait.
+	maxFrames := FlexInt(1)
+	if fullContext {
+		maxFrames = 0
+	}
+	ctxRes, cerr := s.Context(ctx, ContextParams{
+		SessionID: FlexInt(sid),
+		MaxFrames: maxFrames,
+	})
+	if cerr == nil && len(ctxRes.Frames) > 0 {
+		top := ctxRes.Frames[0]
+		out := &StopResult{
+			SessionID: sid,
+			Epoch:     epoch,
+			AdapterID: adapterID,
+			Reason:    "attach",
+			ThreadID:  ctxRes.ThreadID,
+			TopFrame:  &top,
+			Output:    append(formatOutputs(s.router, sid), ctxRes.Output...),
+		}
+		if fullContext {
+			ctxRes.Output = nil
+			out.Context = ctxRes
+		}
+		return out, nil
+	}
+	return s.waitForStop(ctx, sid, epoch, adapterID, cursor, fullContext)
 }
 
 func (s *Service) waitForStop(ctx context.Context, sid core.ServerID, epoch core.Epoch, adapterID string, cursor uint64, fullContext bool) (*StopResult, error) {
