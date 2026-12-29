@@ -76,6 +76,9 @@ func TestDotNetSingleSessionEndToEnd(t *testing.T) {
 	if res.Context == nil {
 		t.Fatalf("expected FullContext populated")
 	}
+	if len(res.TopFrame.Snippet) == 0 {
+		t.Fatalf("expected non-empty source snippet on .NET top frame: %+v", res.TopFrame)
+	}
 
 	foundSum, foundProduct := false, false
 	for _, sc := range res.Context.Scopes {
@@ -106,14 +109,36 @@ func TestDotNetSingleSessionEndToEnd(t *testing.T) {
 	}
 
 	stepRes, err := svc.Step(ctx, StepParams{
-		SessionID: FlexInt(res.SessionID),
-		Mode:      "over",
+		SessionID:   FlexInt(res.SessionID),
+		Mode:        "over",
+		FullContext: true,
 	})
 	if err != nil {
 		t.Fatalf("Step over: %v", err)
 	}
 	if stepRes.Terminated || stepRes.TopFrame == nil || stepRes.TopFrame.Line <= 28 {
 		t.Fatalf("expected step to advance past line 28, got %+v", stepRes)
+	}
+	// Expand structured `box` object created on line 28 via Service.Variables.
+	var boxRef core.VirtualID
+	if stepRes.Context != nil {
+		for _, sc := range stepRes.Context.Scopes {
+			for _, v := range sc.Variables {
+				if v.Name == "box" {
+					boxRef = v.VariablesReference
+				}
+			}
+		}
+	}
+	if boxRef == 0 {
+		t.Fatalf("expected expandable variablesReference for box after stepping past line 28:\n%s", stepRes.FormatText())
+	}
+	boxVars, err := svc.Variables(ctx, VariablesParams{
+		SessionID:          FlexInt(res.SessionID),
+		VariablesReference: FlexInt(boxRef),
+	})
+	if err != nil || len(boxVars.Variables) == 0 {
+		t.Fatalf("Variables(box): res=%+v err=%v", boxVars, err)
 	}
 
 	contRes, err := svc.Continue(ctx, ContinueParams{

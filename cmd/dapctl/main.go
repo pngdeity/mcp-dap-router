@@ -1,3 +1,5 @@
+//go:build unix
+
 // Command dapctl is a thin, zero-context-tax CLI client driving the shared
 // mcp-dap-router Unix-socket daemon.
 package main
@@ -5,8 +7,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -14,75 +18,75 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/pngdeity/mcp-dap-router/internal/shell/daemon"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
 )
 
-func main() {
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
-	}
-	sub := os.Args[1]
-	args := os.Args[2:]
-	ctx := context.Background()
+const defaultClientTimeout = 60 * time.Second
 
-	var err error
-	switch sub {
-	case "daemon":
-		err = cmdDaemon(ctx, args)
-	case "launch":
-		err = cmdLaunch(ctx, args)
-	case "attach":
-		err = cmdAttach(ctx, args)
-	case "core":
-		err = cmdCore(ctx, args)
-	case "sessions":
-		err = cmdSessions(ctx, args)
-	case "context":
-		err = cmdContext(ctx, args)
-	case "step":
-		err = cmdStep(ctx, args)
-	case "continue":
-		err = cmdContinue(ctx, args)
-	case "pause":
-		err = cmdPause(ctx, args)
-	case "eval":
-		err = cmdEval(ctx, args)
-	case "bp":
-		err = cmdBP(ctx, args)
-	case "set-var":
-		err = cmdSetVar(ctx, args)
-	case "info":
-		err = cmdInfo(ctx, args)
-	case "exception-bp":
-		err = cmdExceptionBP(ctx, args)
-	case "exception-info":
-		err = cmdExceptionInfo(ctx, args)
-	case "disassemble":
-		err = cmdDisassemble(ctx, args)
-	case "stop":
-		err = cmdStop(ctx, args)
-	case "shutdown":
-		err = cmdShutdown(ctx, args)
-	case "-h", "--help", "help":
-		usage()
-		return
-	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
-		usage()
-		os.Exit(2)
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "dapctl %s: %v\n", sub, err)
+func main() {
+	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		if errors.Is(err, errUsage) {
+			os.Exit(2)
+		}
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, `usage: dapctl <command> [flags]
+var errUsage = fmt.Errorf("usage")
+
+func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
+	if len(argv) < 1 {
+		usage(stderr)
+		return errUsage
+	}
+	sub := argv[0]
+	args := argv[1:]
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		usage(stderr)
+		return nil
+	}
+
+	dispatch := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
+		"daemon":         cmdDaemon,
+		"launch":         cmdLaunch,
+		"attach":         cmdAttach,
+		"core":           cmdCore,
+		"sessions":       cmdSessions,
+		"context":        cmdContext,
+		"vars":           cmdVars,
+		"step":           cmdStep,
+		"continue":       cmdContinue,
+		"pause":          cmdPause,
+		"eval":           cmdEval,
+		"bp":             cmdBP,
+		"set-var":        cmdSetVar,
+		"info":           cmdInfo,
+		"exception-bp":   cmdExceptionBP,
+		"exception-info": cmdExceptionInfo,
+		"disassemble":    cmdDisassemble,
+		"restart":        cmdRestart,
+		"stop":           cmdStop,
+		"shutdown":       cmdShutdown,
+	}
+	fn, ok := dispatch[sub]
+	if !ok {
+		_, _ = fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
+		usage(stderr)
+		return errUsage
+	}
+	if err := fn(ctx, args, stdout, stderr); err != nil {
+		return fmt.Errorf("dapctl %s: %w", sub, err)
+	}
+	return nil
+}
+
+func usage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, `usage: dapctl <command> [flags]
 
 commands:
   daemon          run foreground Unix-socket daemon
@@ -90,19 +94,34 @@ commands:
   attach          attach to a live process (auto-spawns daemon unless --no-autospawn)
   core            open a post-mortem core dump (auto-spawns daemon unless --no-autospawn)
   sessions        list active sessions
-  context         inspect frames, scopes, variables, and output
+  context         inspect frames, source snippets, scopes, variables, and output
+  vars            expand child variables for a virtualized variablesReference
   step            step over, in, or out
   continue        resume execution until next stop
   pause           pause a running session
   eval            evaluate an expression in a virtualized frame
-  bp              set line breakpoints in a file
+  bp              set line or function breakpoints (pass --functions "" to clear)
   set-var         update a variable inside a virtualized variablesReference
   info            query threads, breakpoints, sources, modules, or capabilities
   exception-bp    configure exception breakpoint filters (capability-gated)
   exception-info  inspect exception details on a stopped thread (capability-gated)
   disassemble     disassemble instructions around a memory reference (capability-gated)
+  restart         restart a launched session in place, bumping its epoch
   stop            terminate or detach a session
   shutdown        stop the daemon`)
+}
+
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+func withClientTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 func daemonSpawnCmd(socketPath string) (*exec.Cmd, error) {
@@ -134,17 +153,32 @@ func maybeAutoSpawn(ctx context.Context, socketPath string, noAutoSpawn bool) er
 	return daemon.EnsureRunning(ctx, socketPath, daemonSpawnCmd)
 }
 
-func printOut(asJSON bool, v any, text string) error {
+func printOut(w io.Writer, asJSON bool, v any, text string) error {
 	if asJSON {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(v)
 	}
-	fmt.Println(text)
-	return nil
+	_, err := fmt.Fprintln(w, text)
+	return err
 }
 
-func parseBreaks(raw string) ([]workflow.BreakpointSpec, error) {
+func callerCwd() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return cwd
+}
+
+func resolveClientPath(cwd, p string) string {
+	if p == "" || filepath.IsAbs(p) || cwd == "" {
+		return p
+	}
+	return filepath.Join(cwd, p)
+}
+
+func parseBreaks(cwd, raw string) ([]workflow.BreakpointSpec, error) {
 	if raw == "" {
 		return nil, nil
 	}
@@ -163,7 +197,10 @@ func parseBreaks(raw string) ([]workflow.BreakpointSpec, error) {
 		if err != nil || ln <= 0 {
 			return nil, fmt.Errorf("invalid breakpoint %q", item)
 		}
-		out = append(out, workflow.BreakpointSpec{File: item[:idx], Line: workflow.FlexInt(ln)})
+		out = append(out, workflow.BreakpointSpec{
+			File: resolveClientPath(cwd, item[:idx]),
+			Line: workflow.FlexInt(ln),
+		})
 	}
 	return out, nil
 }
@@ -190,8 +227,18 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func cmdDaemon(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+func cmdDaemon(ctx context.Context, args []string, _, stderr io.Writer) error {
+	fs := newFlagSet("daemon", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -203,16 +250,17 @@ func cmdDaemon(ctx context.Context, args []string) error {
 	if err := srv.Listen(); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "dapctl daemon listening at %s\n", srv.SocketPath())
+	_, _ = fmt.Fprintf(stderr, "dapctl daemon listening at %s\n", srv.SocketPath())
 	return srv.Serve(sigCtx)
 }
 
-func cmdLaunch(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("launch", flag.ContinueOnError)
+func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("launch", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	debugger := fs.String("debugger", "gdb", "debugger: gdb, delve, bash, or dotnet")
 	mode := fs.String("mode", "binary", "launch mode: binary or source")
 	path := fs.String("path", "", "program path (.dll for dotnet)")
+	cwdFlag := fs.String("cwd", "", "working directory for target (defaults to caller cwd)")
 	progArgs := fs.String("args", "", "comma-separated program arguments")
 	var repeatArgs stringSliceFlag
 	fs.Var(&repeatArgs, "arg", "program argument (repeatable; preserves commas)")
@@ -225,15 +273,24 @@ func cmdLaunch(ctx context.Context, args []string) error {
 	bashBinary := fs.String("bash-binary", "", "path to shell-debug-adapter executable")
 	bashAdapter := fs.String("bash-adapter", "", "path to vscode-bash-debug out/bashDebug.js")
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	if err := maybeAutoSpawn(ctx, *sock, *noAutoSpawn); err != nil {
 		return err
 	}
-	bps, err := parseBreaks(*breaks)
+	cwd := *cwdFlag
+	if cwd == "" {
+		cwd = callerCwd()
+	} else if !filepath.IsAbs(cwd) {
+		cwd = resolveClientPath(callerCwd(), cwd)
+	}
+	bps, err := parseBreaks(cwd, *breaks)
 	if err != nil {
 		return err
 	}
@@ -245,7 +302,8 @@ func cmdLaunch(ctx context.Context, args []string) error {
 	err = daemon.Call(ctx, *sock, "launch", workflow.LaunchParams{
 		Debugger:        *debugger,
 		Mode:            *mode,
-		Path:            *path,
+		Path:            resolveClientPath(cwd, *path),
+		Cwd:             cwd,
 		Args:            launchArgs,
 		Breakpoints:     bps,
 		StopOnEntry:     *stopEntry,
@@ -260,107 +318,123 @@ func cmdLaunch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdAttach(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
+func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("attach", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	debugger := fs.String("debugger", "gdb", "debugger: gdb, delve, or dotnet")
 	pid := fs.Int("pid", 0, "process ID")
 	path := fs.String("path", "", "optional executable path")
 	full := fs.Bool("full", false, "return full context on stop")
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	if err := maybeAutoSpawn(ctx, *sock, *noAutoSpawn); err != nil {
 		return err
 	}
+	cwd := callerCwd()
 	var res workflow.StopResult
 	err := daemon.Call(ctx, *sock, "attach", workflow.AttachParams{
 		Debugger:       *debugger,
 		ProcessID:      workflow.FlexInt(*pid),
-		Path:           *path,
+		Path:           resolveClientPath(cwd, *path),
 		FullContext:    *full,
 		NetCoreDbgPath: *netcoredbg,
 	}, &res)
 	if err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdCore(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("core", flag.ContinueOnError)
+func cmdCore(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("core", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	debugger := fs.String("debugger", "gdb", "debugger: gdb or delve")
 	coreFile := fs.String("core", "", "core dump file path")
 	path := fs.String("path", "", "optional executable path")
 	full := fs.Bool("full", false, "return full context on stop")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	if err := maybeAutoSpawn(ctx, *sock, *noAutoSpawn); err != nil {
 		return err
 	}
+	cwd := callerCwd()
 	var res workflow.StopResult
 	err := daemon.Call(ctx, *sock, "core", workflow.CoreParams{
 		Debugger:     *debugger,
-		CoreFilePath: *coreFile,
-		Path:         *path,
+		CoreFilePath: resolveClientPath(cwd, *coreFile),
+		Path:         resolveClientPath(cwd, *path),
 		FullContext:  *full,
 	}, &res)
 	if err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdSessions(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
+func cmdSessions(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("sessions", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var sessions []router.SessionInfo
 	if err := daemon.Call(ctx, *sock, "sessions", nil, &sessions); err != nil {
 		return err
 	}
 	if *asJSON {
-		return printOut(true, sessions, "")
+		return printOut(stdout, true, sessions, "")
 	}
 	if len(sessions) == 0 {
-		fmt.Println("No active sessions.")
-		return nil
+		_, err := fmt.Fprintln(stdout, "No active sessions.")
+		return err
 	}
 	for _, s := range sessions {
-		fmt.Printf("session %d (epoch %d, %s): phase=%s stopped=%t orphans=%d\n",
-			s.ServerID, s.Epoch, s.AdapterID, s.Phase, s.Stopped, s.OrphanDrops)
+		if _, err := fmt.Fprintf(stdout, "session %d (epoch %d, %s): phase=%s stopped=%t orphans=%d\n",
+			s.ServerID, s.Epoch, s.AdapterID, s.Phase, s.Stopped, s.OrphanDrops); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func cmdContext(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("context", flag.ContinueOnError)
+func cmdContext(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("context", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	thread := fs.Int64("thread", 0, "virtual thread ID")
 	frame := fs.Int64("frame", 0, "virtual frame ID")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	p := workflow.ContextParams{
 		SessionID: workflow.FlexInt(*session),
 		ThreadID:  workflow.FlexInt(*thread),
 	}
-	if *frame > 0 {
+	if flagWasSet(fs, "frame") {
 		fv := workflow.FlexInt(*frame)
 		p.FrameID = &fv
 	}
@@ -368,19 +442,50 @@ func cmdContext(ctx context.Context, args []string) error {
 	if err := daemon.Call(ctx, *sock, "context", p, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdStep(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("step", flag.ContinueOnError)
+func cmdVars(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("vars", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
-	mode := fs.String("mode", "over", "step mode: over, in, or out")
-	full := fs.Bool("full", false, "return full context on stop")
+	ref := fs.Int64("ref", 0, "virtual variablesReference")
+	filter := fs.String("filter", "", "optional filter: indexed or named")
+	start := fs.Int64("start", 0, "start index for paging")
+	count := fs.Int64("count", 0, "max child variables to fetch")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
+	var res workflow.VariablesResult
+	if err := daemon.Call(ctx, *sock, "variables", workflow.VariablesParams{
+		SessionID:          workflow.FlexInt(*session),
+		VariablesReference: workflow.FlexInt(*ref),
+		Filter:             *filter,
+		Start:              workflow.FlexInt(*start),
+		Count:              workflow.FlexInt(*count),
+	}, &res); err != nil {
+		return err
+	}
+	return printOut(stdout, *asJSON, res, res.FormatText())
+}
+
+func cmdStep(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("step", stderr)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	mode := fs.String("mode", "over", "step mode: over, in, or out")
+	full := fs.Bool("full", false, "return full context on stop")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res workflow.StopResult
 	if err := daemon.Call(ctx, *sock, "step", workflow.StepParams{
 		SessionID:   workflow.FlexInt(*session),
@@ -389,18 +494,21 @@ func cmdStep(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdContinue(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("continue", flag.ContinueOnError)
+func cmdContinue(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("continue", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	full := fs.Bool("full", false, "return full context on stop")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res workflow.StopResult
 	if err := daemon.Call(ctx, *sock, "continue", workflow.ContinueParams{
 		SessionID:   workflow.FlexInt(*session),
@@ -408,18 +516,21 @@ func cmdContinue(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdPause(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("pause", flag.ContinueOnError)
+func cmdPause(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("pause", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	thread := fs.Int64("thread", 0, "virtual thread ID")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res map[string]string
 	if err := daemon.Call(ctx, *sock, "pause", workflow.PauseParams{
 		SessionID: workflow.FlexInt(*session),
@@ -427,24 +538,27 @@ func cmdPause(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res["message"])
+	return printOut(stdout, *asJSON, res, res["message"])
 }
 
-func cmdEval(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
+func cmdEval(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("eval", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	expr := fs.String("expr", "", "expression to evaluate")
 	frame := fs.Int64("frame", 0, "virtual frame ID")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	p := workflow.EvaluateParams{
 		SessionID:  workflow.FlexInt(*session),
 		Expression: *expr,
 	}
-	if *frame > 0 {
+	if flagWasSet(fs, "frame") {
 		fv := workflow.FlexInt(*frame)
 		p.FrameID = &fv
 	}
@@ -452,20 +566,23 @@ func cmdEval(ctx context.Context, args []string) error {
 	if err := daemon.Call(ctx, *sock, "evaluate", p, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdBP(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("bp", flag.ContinueOnError)
+func cmdBP(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("bp", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	file := fs.String("file", "", "source file path")
 	linesRaw := fs.String("lines", "", "comma-separated line numbers")
-	funcsRaw := fs.String("functions", "", "comma-separated function names")
+	funcsRaw := fs.String("functions", "", "comma-separated function names (pass \"\" explicitly to clear)")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var lines []int
 	for _, s := range strings.Split(*linesRaw, ",") {
 		s = strings.TrimSpace(s)
@@ -478,29 +595,39 @@ func cmdBP(ctx context.Context, args []string) error {
 		}
 		lines = append(lines, n)
 	}
+	var funcs []string
+	if flagWasSet(fs, "functions") {
+		funcs = splitCSV(*funcsRaw)
+		if funcs == nil {
+			funcs = []string{}
+		}
+	}
 	var res workflow.BreakpointsResult
 	if err := daemon.Call(ctx, *sock, "breakpoint", workflow.BreakpointParams{
 		SessionID: workflow.FlexInt(*session),
-		File:      *file,
+		File:      resolveClientPath(callerCwd(), *file),
 		Lines:     lines,
-		Functions: splitCSV(*funcsRaw),
+		Functions: funcs,
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdSetVar(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("set-var", flag.ContinueOnError)
+func cmdSetVar(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("set-var", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	ref := fs.Int64("ref", 0, "virtual variablesReference")
 	name := fs.String("name", "", "variable name")
 	val := fs.String("value", "", "new value expression")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res workflow.SetVariableResult
 	if err := daemon.Call(ctx, *sock, "set_variable", workflow.SetVariableParams{
 		SessionID:          workflow.FlexInt(*session),
@@ -510,18 +637,21 @@ func cmdSetVar(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdInfo(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("info", flag.ContinueOnError)
+func cmdInfo(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("info", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	kind := fs.String("type", "threads", "info type: threads, breakpoints, sources, modules, or capabilities")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res map[string]string
 	if err := daemon.Call(ctx, *sock, "info", workflow.InfoParams{
 		SessionID: workflow.FlexInt(*session),
@@ -529,18 +659,21 @@ func cmdInfo(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res["message"])
+	return printOut(stdout, *asJSON, res, res["message"])
 }
 
-func cmdExceptionBP(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("exception-bp", flag.ContinueOnError)
+func cmdExceptionBP(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("exception-bp", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	filters := fs.String("filters", "", "comma-separated exception breakpoint filter IDs")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res workflow.BreakpointsResult
 	if err := daemon.Call(ctx, *sock, "exception_breakpoints", workflow.ExceptionBreakpointParams{
 		SessionID: workflow.FlexInt(*session),
@@ -548,18 +681,21 @@ func cmdExceptionBP(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdExceptionInfo(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("exception-info", flag.ContinueOnError)
+func cmdExceptionInfo(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("exception-info", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	thread := fs.Int64("thread", 0, "virtual thread ID")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res workflow.ExceptionInfoResult
 	if err := daemon.Call(ctx, *sock, "exception_info", workflow.ExceptionInfoParams{
 		SessionID: workflow.FlexInt(*session),
@@ -567,11 +703,11 @@ func cmdExceptionInfo(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdDisassemble(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("disassemble", flag.ContinueOnError)
+func cmdDisassemble(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("disassemble", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
 	memRef := fs.String("memory-ref", "", "memoryReference (address or symbol expression)")
@@ -579,10 +715,13 @@ func cmdDisassemble(ctx context.Context, args []string) error {
 	instrOffset := fs.Int64("instruction-offset", 0, "instruction offset")
 	count := fs.Int("count", 32, "number of instructions")
 	resolveSymbols := fs.Bool("resolve-symbols", true, "resolve symbol names")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res workflow.DisassembleResult
 	if err := daemon.Call(ctx, *sock, "disassemble", workflow.DisassembleParams{
 		SessionID:         workflow.FlexInt(*session),
@@ -594,18 +733,43 @@ func cmdDisassemble(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res.FormatText())
+	return printOut(stdout, *asJSON, res, res.FormatText())
 }
 
-func cmdStop(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+func cmdRestart(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("restart", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	session := fs.Int("session", 0, "session ID")
-	detach := fs.Bool("detach", false, "detach without terminating")
+	full := fs.Bool("full", false, "return full context on stop")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
+	var res workflow.StopResult
+	if err := daemon.Call(ctx, *sock, "restart", workflow.RestartParams{
+		SessionID:   workflow.FlexInt(*session),
+		FullContext: *full,
+	}, &res); err != nil {
+		return err
+	}
+	return printOut(stdout, *asJSON, res, res.FormatText())
+}
+
+func cmdStop(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("stop", stderr)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	detach := fs.Bool("detach", false, "detach without terminating")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	var res map[string]string
 	if err := daemon.Call(ctx, *sock, "stop", workflow.StopParams{
 		SessionID: workflow.FlexInt(*session),
@@ -613,14 +777,17 @@ func cmdStop(ctx context.Context, args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	return printOut(*asJSON, res, res["message"])
+	return printOut(stdout, *asJSON, res, res["message"])
 }
 
-func cmdShutdown(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("shutdown", flag.ContinueOnError)
+func cmdShutdown(ctx context.Context, args []string, _, stderr io.Writer) error {
+	fs := newFlagSet("shutdown", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
 	return daemon.Call(ctx, *sock, "shutdown", nil, nil)
 }

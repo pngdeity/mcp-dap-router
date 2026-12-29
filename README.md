@@ -16,12 +16,12 @@ Per-tier detail is in [`docs/tiers.md`](docs/tiers.md).
 
 ## Verification layers
 
-| Tier | Subject                        | Method                                             | What it checks                                                                                                                                                                              |
-| ---- | ------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0    | Module scaffold & shell        | `go build`, `go test`                              | The module, router, workflow, MCP/daemon frontends, and tests compile and pass (including live GDB and `.NET` E2E).                                                                         |
-| 1    | Lifecycle and response custody | TLA+ (TLC + Apalache)                              | `CrossServerIsolation`, `OutboxDrains`, non-vacuity orphan control, Apalache symbolic check at `MaxRequests=2`, and concurrent `pending[seq]` custody (`BoundaryCustodyConcurrent`).        |
-| 2    | The ID translation core        | Z3 (SMT) transition system                         | Inductive invariant `Inv(S)` over all 7 `core.Table` transitions; derives injectivity, exact reversibility, epoch monotonicity (even at 0 live bindings), and `TombstoneKinds` selectivity. |
-| 3    | The imperative shell           | Schema-generated DAP 1.71.0 types + race/E2E tests | Generated `dap.*Arguments` and `dispatch.gen.go` event bodies (preserving `frameId: 0`); tests verify runtime isolation, custody, timeouts, fast-fail launch, and daemon locking.           |
+| Tier | Subject                        | Method                                             | What it checks                                                                                                                                                                                                 |
+| ---- | ------------------------------ | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Module scaffold & shell        | `go build`, `go test`                              | The module, router, workflow, MCP/daemon frontends, and tests compile and pass (including live GDB and `.NET` E2E).                                                                                            |
+| 1    | Lifecycle and response custody | TLA+ (TLC + Apalache)                              | `CrossServerIsolation`, `OutboxDrains`, non-vacuity orphan control, Apalache symbolic check at `MaxRequests=2`, and concurrent `pending[seq]` custody (`BoundaryCustodyConcurrent`).                           |
+| 2    | The ID translation core        | Z3 (SMT) transition system                         | Inductive invariant `Inv(S)` over all 7 `core.Table` transitions; derives injectivity, exact reversibility, epoch monotonicity (even at 0 live bindings), and `TombstoneKinds` selectivity.                    |
+| 3    | The imperative shell           | Schema-generated DAP 1.71.0 types + race/E2E tests | Generated `dap.*Arguments` and `dispatch.gen.go` event bodies (preserving `frameId: 0`); tests verify runtime isolation, custody, event sanitization, timeouts, fast-fail launch, respawn, and daemon locking. |
 
 The split follows a *Functional Core, Imperative Shell* discipline: the pure
 logic carries the proofs, and the I/O layer sits strictly under
@@ -60,13 +60,14 @@ internal/shell/
   dapwire/          Content-Length framing & typed envelope codec
   adapter/          GDB (14+/16+/18+), Delve, Bash, .NET (netcoredbg), and Pipe backends
   router/           Atomic pending[seq] custody router & multi-server supervisor
-  workflow/         Shared macro-operations, VirtualID mapping, FlexInt, formatting
-  mcp/              Thin MCP server (16 tools, 2 prompts) with SerializedConn notifications
-  daemon/           Unix-socket JSON-RPC 2.0 server, client, and auto-spawn helper
-cmd/mcp-dap-router/ Single binary: MCP stdio (default) or --daemon mode
-cmd/dapctl/         Thin CLI frontend driving the shared daemon socket
+  workflow/         Shared macro-operations, VirtualID mapping, source snippets, restart, FlexInt
+  mcp/              Thin MCP server (18 tools, 2 prompts) with session ownership & SerializedConn
+  daemon/           Unix-socket JSON-RPC 2.0 server, client, and auto-spawn helper (unix)
+cmd/mcp-dap-router/ Single binary: MCP stdio (default) or --daemon mode (unix)
+cmd/dapctl/         Thin CLI frontend driving the shared daemon socket (unix)
 skills/dapctl/      Zero-context-tax SKILL.md for shell-capable agents
 testdata/c/         Minimal C fixtures for real GDB single/multi-session E2E tests
+testdata/go/        Minimal Go fixture for live Delve E2E tests
 testdata/dotnet/    Minimal .NET 10 fixture for live netcoredbg & polyglot E2E tests
 testdata/bash/      Minimal Bash fixture for Bash workflow & live adapter tests
 tools/verify/       The verification driver
@@ -79,13 +80,14 @@ bin/                Vendored TLC and Apalache (git-ignored; see CONTRIBUTING.md)
 
 ### MCP stdio server (`mcp-dap-router`)
 
-Exposes 16 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
-`debug_context`, `debug_step`, `debug_continue`, `debug_pause`,
-`debug_evaluate`, `debug_breakpoint`, `debug_set_variable`, `debug_info`,
-`debug_exception_breakpoints`, `debug_exception_info`, `debug_disassemble`,
-`debug_stop`) and 2 prompts (`debug-session`, `debug-polyglot`), forwarding
-adapter events as `notifications/dap/event` through a write-serialized
-`mcp.Connection` wrapper.
+Exposes 18 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
+`debug_context`, `debug_variables`, `debug_step`, `debug_continue`,
+`debug_pause`, `debug_evaluate`, `debug_breakpoint`, `debug_set_variable`,
+`debug_info`, `debug_exception_breakpoints`, `debug_exception_info`,
+`debug_disassemble`, `debug_restart`, `debug_stop`) and 2 prompts
+(`debug-session`, `debug-polyglot`), enforcing per-`ServerSession` ownership
+and forwarding adapter events as sanitized `notifications/dap/event` frames
+through a write-serialized `mcp.Connection` wrapper.
 
 ### Daemon + `dapctl` CLI
 
@@ -105,13 +107,17 @@ dapctl stop --session 1
 dapctl shutdown
 ```
 
-Full subcommand set: `launch`, `attach`, `core`, `sessions`, `context`, `step`,
-`continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`,
-`exception-info`, `disassemble`, `stop`, `shutdown`, `daemon`.
+Full subcommand set: `launch`, `attach`, `core`, `sessions`, `context`, `vars`,
+`step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`,
+`exception-info`, `disassemble`, `restart`, `stop`, `shutdown`, `daemon`.
 
-Every ID crossing either frontend boundary is a `core.VirtualID`. Stale handles
-from superseded epochs return `core.ErrStaleEpoch` distinctly from
-`core.ErrUnknownID`.
+Client-side path flags resolve against the caller's cwd (or `--cwd` on
+`launch`), RPC calls default to `--timeout 60s`, and Unix (`linux`/`darwin`)
+platforms are targeted until after v1.0.
+
+Every ID crossing either frontend boundary (including `notifications/dap/event`
+bodies) is a `core.VirtualID`. Stale handles from superseded epochs return
+`core.ErrStaleEpoch` distinctly from `core.ErrUnknownID`.
 
 ## Known limitations
 

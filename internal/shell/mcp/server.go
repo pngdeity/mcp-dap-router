@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/pngdeity/mcp-dap-router/internal/core"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
 )
@@ -119,12 +121,16 @@ func (t *NotifyTransport) EmitDAPEvent(ctx context.Context, ev router.RouterEven
 type Server struct {
 	mcp *mcp.Server
 	svc *workflow.Service
+
+	mu     sync.Mutex
+	owners map[core.ServerID]*mcp.ServerSession
 }
 
 // New constructs an MCP server exposing workflow.Service tools.
 func New(svc *workflow.Service) *Server {
 	s := &Server{
-		svc: svc,
+		svc:    svc,
+		owners: make(map[core.ServerID]*mcp.ServerSession),
 		mcp: mcp.NewServer(&mcp.Implementation{
 			Name:    "mcp-dap-router",
 			Version: "0.1.0",
@@ -133,6 +139,48 @@ func New(svc *workflow.Service) *Server {
 	s.registerTools()
 	s.registerPrompts()
 	return s
+}
+
+func (s *Server) recordOwner(sid core.ServerID, c caller) {
+	if c.session == nil || sid == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.owners[sid] = c.session
+	s.mu.Unlock()
+}
+
+func (s *Server) clearOwner(sid core.ServerID) {
+	s.mu.Lock()
+	delete(s.owners, sid)
+	s.mu.Unlock()
+}
+
+func (s *Server) canSeeSession(sid core.ServerID, sess *mcp.ServerSession) bool {
+	if sess == nil {
+		return true
+	}
+	s.mu.Lock()
+	owner := s.owners[sid]
+	s.mu.Unlock()
+	return owner == nil || owner == sess
+}
+
+func (s *Server) checkOwner(sid workflow.FlexInt, c caller) error {
+	if c.session == nil {
+		return nil
+	}
+	n := sid.Int64()
+	if n <= 0 || n > math.MaxUint16 {
+		return nil
+	}
+	s.mu.Lock()
+	owner := s.owners[core.ServerID(n)]
+	s.mu.Unlock()
+	if owner != nil && owner != c.session {
+		return fmt.Errorf("session %d belongs to a different MCP client session", n)
+	}
+	return nil
 }
 
 // MCPServer returns the underlying SDK server.
@@ -166,6 +214,9 @@ func (s *Server) Run(ctx context.Context, baseTransport mcp.Transport) error {
 			case ev, ok := <-ch:
 				if !ok {
 					return
+				}
+				if !s.canSeeSession(ev.ServerID, session) {
+					continue
 				}
 				_ = nt.EmitDAPEvent(runCtx, ev)
 			case <-runCtx.Done():
@@ -237,9 +288,16 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_context",
-		Description: "Inspect stack frames, scopes, local variables, and captured output for a session. All returned IDs are VirtualIDs.",
+		Description: "Inspect stack frames, source snippets, scopes, local variables, and captured output for a session. All returned IDs are VirtualIDs.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.ContextParams) (*mcp.CallToolResult, any, error) {
 		return s.handleContext(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_variables",
+		Description: "Expand child variables inside a virtualized variablesReference container (structs, arrays, maps, objects, or expensive scopes).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.VariablesParams) (*mcp.CallToolResult, any, error) {
+		return s.handleVariables(ctx, callerFromRequest(req), in)
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
@@ -313,6 +371,13 @@ func (s *Server) registerTools() {
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_restart",
+		Description: "Restart a launched session in place, bumping its epoch so all previous VirtualIDs fail with ErrStaleEpoch while re-applying tracked breakpoints.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.RestartParams) (*mcp.CallToolResult, any, error) {
+		return s.handleRestart(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_stop",
 		Description: "Terminate or detach one session without disturbing any other active session.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.StopParams) (*mcp.CallToolResult, any, error) {
@@ -366,31 +431,37 @@ func (s *Server) registerPrompts() {
 	})
 }
 
-func (s *Server) handleLaunch(ctx context.Context, _ caller, in workflow.LaunchParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleLaunch(ctx context.Context, c caller, in workflow.LaunchParams) (*mcp.CallToolResult, any, error) {
 	res, err := s.svc.Launch(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
 	}
+	s.recordOwner(res.SessionID, c)
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleAttach(ctx context.Context, _ caller, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleAttach(ctx context.Context, c caller, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
 	res, err := s.svc.Attach(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
 	}
+	s.recordOwner(res.SessionID, c)
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleCore(ctx context.Context, _ caller, in workflow.CoreParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleCore(ctx context.Context, c caller, in workflow.CoreParams) (*mcp.CallToolResult, any, error) {
 	res, err := s.svc.Core(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
 	}
+	s.recordOwner(res.SessionID, c)
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleExceptionBreakpoints(ctx context.Context, _ caller, in workflow.ExceptionBreakpointParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleExceptionBreakpoints(ctx context.Context, c caller, in workflow.ExceptionBreakpointParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.SetExceptionBreakpoints(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -398,7 +469,10 @@ func (s *Server) handleExceptionBreakpoints(ctx context.Context, _ caller, in wo
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleExceptionInfo(ctx context.Context, _ caller, in workflow.ExceptionInfoParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleExceptionInfo(ctx context.Context, c caller, in workflow.ExceptionInfoParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.ExceptionInfo(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -406,7 +480,10 @@ func (s *Server) handleExceptionInfo(ctx context.Context, _ caller, in workflow.
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleDisassemble(ctx context.Context, _ caller, in workflow.DisassembleParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleDisassemble(ctx context.Context, c caller, in workflow.DisassembleParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.Disassemble(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -414,20 +491,28 @@ func (s *Server) handleDisassemble(ctx context.Context, _ caller, in workflow.Di
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleSessions(_ context.Context, _ caller) (*mcp.CallToolResult, any, error) {
-	sessions := s.svc.ListSessions()
-	if len(sessions) == 0 {
-		return textResult("No active sessions."), nil, nil
-	}
+func (s *Server) handleSessions(_ context.Context, c caller) (*mcp.CallToolResult, any, error) {
+	all := s.svc.ListSessions()
 	var b strings.Builder
-	for _, info := range sessions {
+	count := 0
+	for _, info := range all {
+		if !s.canSeeSession(info.ServerID, c.session) {
+			continue
+		}
+		count++
 		fmt.Fprintf(&b, "session %d (epoch %d, %s): phase=%s stopped=%t orphans=%d\n",
 			info.ServerID, info.Epoch, info.AdapterID, info.Phase, info.Stopped, info.OrphanDrops)
+	}
+	if count == 0 {
+		return textResult("No active sessions."), nil, nil
 	}
 	return textResult(strings.TrimRight(b.String(), "\n")), nil, nil
 }
 
-func (s *Server) handleContext(ctx context.Context, _ caller, in workflow.ContextParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleContext(ctx context.Context, c caller, in workflow.ContextParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.Context(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -435,7 +520,21 @@ func (s *Server) handleContext(ctx context.Context, _ caller, in workflow.Contex
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleStep(ctx context.Context, _ caller, in workflow.StepParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleVariables(ctx context.Context, c caller, in workflow.VariablesParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
+	res, err := s.svc.Variables(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleStep(ctx context.Context, c caller, in workflow.StepParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.Step(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -443,7 +542,10 @@ func (s *Server) handleStep(ctx context.Context, _ caller, in workflow.StepParam
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleContinue(ctx context.Context, _ caller, in workflow.ContinueParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleContinue(ctx context.Context, c caller, in workflow.ContinueParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.Continue(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -451,7 +553,10 @@ func (s *Server) handleContinue(ctx context.Context, _ caller, in workflow.Conti
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handlePause(ctx context.Context, _ caller, in workflow.PauseParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handlePause(ctx context.Context, c caller, in workflow.PauseParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	msg, err := s.svc.Pause(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -459,7 +564,10 @@ func (s *Server) handlePause(ctx context.Context, _ caller, in workflow.PausePar
 	return textResult(msg), nil, nil
 }
 
-func (s *Server) handleEvaluate(ctx context.Context, _ caller, in workflow.EvaluateParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleEvaluate(ctx context.Context, c caller, in workflow.EvaluateParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.Evaluate(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -467,7 +575,10 @@ func (s *Server) handleEvaluate(ctx context.Context, _ caller, in workflow.Evalu
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleBreakpoint(ctx context.Context, _ caller, in workflow.BreakpointParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleBreakpoint(ctx context.Context, c caller, in workflow.BreakpointParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.SetBreakpoints(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -475,7 +586,10 @@ func (s *Server) handleBreakpoint(ctx context.Context, _ caller, in workflow.Bre
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleSetVariable(ctx context.Context, _ caller, in workflow.SetVariableParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleSetVariable(ctx context.Context, c caller, in workflow.SetVariableParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	res, err := s.svc.SetVariable(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -483,7 +597,10 @@ func (s *Server) handleSetVariable(ctx context.Context, _ caller, in workflow.Se
 	return textResult(res.FormatText()), nil, nil
 }
 
-func (s *Server) handleInfo(ctx context.Context, _ caller, in workflow.InfoParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleInfo(ctx context.Context, c caller, in workflow.InfoParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	msg, err := s.svc.Info(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
@@ -491,10 +608,27 @@ func (s *Server) handleInfo(ctx context.Context, _ caller, in workflow.InfoParam
 	return textResult(msg), nil, nil
 }
 
-func (s *Server) handleStop(ctx context.Context, _ caller, in workflow.StopParams) (*mcp.CallToolResult, any, error) {
+func (s *Server) handleRestart(ctx context.Context, c caller, in workflow.RestartParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
+	res, err := s.svc.Restart(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleStop(ctx context.Context, c caller, in workflow.StopParams) (*mcp.CallToolResult, any, error) {
+	if err := s.checkOwner(in.SessionID, c); err != nil {
+		return errResult(err), nil, nil
+	}
 	msg, err := s.svc.Stop(ctx, in)
 	if err != nil {
 		return errResult(err), nil, nil
+	}
+	if n := in.SessionID.Int64(); n > 0 && n <= math.MaxUint16 {
+		s.clearOwner(core.ServerID(n))
 	}
 	return textResult(msg), nil, nil
 }

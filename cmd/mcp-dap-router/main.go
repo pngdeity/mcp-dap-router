@@ -1,3 +1,5 @@
+//go:build unix
+
 // Command mcp-dap-router runs the multi-session DAP router as either an MCP
 // stdio server (default) or a Unix-socket daemon for dapctl.
 package main
@@ -6,6 +8,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,12 +22,22 @@ import (
 )
 
 func main() {
-	daemonMode := flag.Bool("daemon", false, "run as a Unix-socket JSON-RPC daemon for dapctl instead of MCP stdio")
-	socketPath := flag.String("socket", daemon.DefaultSocketPath(), "Unix socket path when --daemon is set")
-	flag.Parse()
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("mcp-dap-router", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	daemonMode := fs.Bool("daemon", false, "run as a Unix-socket JSON-RPC daemon for dapctl instead of MCP stdio")
+	socketPath := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path when --daemon is set")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	r := router.New()
 	svc := workflow.New(r, nil)
@@ -33,20 +46,18 @@ func main() {
 	if *daemonMode {
 		srv := daemon.New(svc, *socketPath)
 		if err := srv.Listen(); err != nil {
-			fmt.Fprintf(os.Stderr, "mcp-dap-router daemon listen error: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("mcp-dap-router daemon listen error: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "mcp-dap-router daemon listening at %s\n", srv.SocketPath())
+		_, _ = fmt.Fprintf(stderr, "mcp-dap-router daemon listening at %s\n", srv.SocketPath())
 		if err := srv.Serve(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "mcp-dap-router daemon error: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("mcp-dap-router daemon error: %w", err)
 		}
-		return
+		return nil
 	}
 
 	srv := mcpserver.New(svc)
 	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
-		fmt.Fprintf(os.Stderr, "mcp-dap-router MCP error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("mcp-dap-router MCP error: %w", err)
 	}
+	return nil
 }

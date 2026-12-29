@@ -18,14 +18,38 @@
   `Info("capabilities")`, and virtualized `StopResult.HitBreakpointIDs` in
   `internal/shell/workflow`, exposed across MCP (`16` tools + `2` prompts) and
   `dapctl`.
+- Nested variable expansion (`debug_variables` / `dapctl vars`), in-place
+  session restart with epoch bump (`debug_restart` / `dapctl restart`), source
+  snippets in `Context`/`StopResult`, explicit `cwd` support on launch across
+  all adapters, and clearing function breakpoints via empty slice.
+- Per-`ServerSession` ownership enforcement in the MCP server (filtering
+  `debug_sessions` and `notifications/dap/event` and rejecting cross-client tool
+  calls) and sanitized/virtualized `notifications/dap/event` bodies.
+- Live Delve (`dlv v1.28.0`) E2E test suite, Bash subprocess stdio E2E test,
+  `cmd/dapctl` and `cmd/mcp-dap-router` unit tests, and CI installation of
+  `gdb`, `dlv`, `.NET 10`, and `netcoredbg`.
 - Detached daemon auto-spawn (`daemon.EnsureRunning`) in `dapctl` `launch`,
   `attach`, and `core` (opt out with `--no-autospawn`), plus
   `skills/dapctl/SKILL.md`.
 - GitHub Actions verification workflow (`.github/workflows/verify.yml`)
   running `go run ./tools/verify` (Tier 0–2 TLC, Apalache, and Z3) on every push and PR.
 
+### Changed
+
+- Targeted Unix platforms (`linux`/`darwin`) in `.github/workflows/go.yml` and
+  `//go:build unix` for `daemon`, `cmd/dapctl`, and `cmd/mcp-dap-router` until
+  after v1.0.
+
+### Removed
+
+- Removed initial bootstrap prompt files `handoff.md` and `supplement.md`.
+
 ### Fixed
 
+- Resolved relative paths in `dapctl` against the caller's cwd (forwarding
+  `--cwd` to the shared daemon), fixed explicit `--frame 0` handling in
+  `context`/`eval`, and added client RPC deadlines (`--timeout 60s` and
+  `conn.SetDeadline` in `daemon.Call`).
 - Upgraded `.golangci.yml` and `.github/workflows/go.yml` to `golangci-lint` v2
   for Go 1.26 and resolved all `gosec` v2.31.0 and linter findings (including
   bounds-checking `SessionID` conversions in `workflow`).

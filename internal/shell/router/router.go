@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -475,14 +476,117 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 	s.mu.Unlock()
 	close(prev)
 
+	sanitizedBody := s.sanitizeEventBody(evName, typedBody)
 	s.router.broadcast(RouterEvent{
 		ServerID:  s.id,
 		Epoch:     epoch,
 		Event:     env.Event,
 		Seq:       evSeq,
-		Body:      env.Body,
+		Body:      sanitizedBody,
 		ThreadVID: threadVID,
 	})
+}
+
+func toInt32VID(v core.VirtualID) (int32, bool) {
+	if v <= 0 || v > math.MaxInt32 {
+		return 0, false
+	}
+	return int32(v), true
+}
+
+func (s *managedServer) virtualizeEventID(kind core.IDKind, rawID core.DAPID) (int32, bool) {
+	vid, err := s.router.Virtualize(s.id, kind, rawID)
+	if err != nil {
+		return 0, false
+	}
+	return toInt32VID(vid)
+}
+
+func (s *managedServer) virtualizeEventIDPtr(kind core.IDKind, raw *int32) *int32 {
+	if raw == nil {
+		return nil
+	}
+	v, ok := s.virtualizeEventID(kind, core.DAPID(*raw))
+	if !ok {
+		return nil
+	}
+	return &v
+}
+
+func (s *managedServer) sanitizeStoppedEvent(body *dap.StoppedEventBody) {
+	body.ThreadId = s.virtualizeEventIDPtr(core.KindThread, body.ThreadId)
+	if len(body.HitBreakpointIds) > 0 {
+		vids := make([]int32, 0, len(body.HitBreakpointIds))
+		for _, bpID := range body.HitBreakpointIds {
+			if v, ok := s.virtualizeEventID(core.KindBreakpoint, core.DAPID(bpID)); ok {
+				vids = append(vids, v)
+			}
+		}
+		body.HitBreakpointIds = vids
+	}
+}
+
+func (s *managedServer) sanitizeOutputEvent(body *dap.OutputEventBody) {
+	if body.VariablesReference != nil && *body.VariablesReference > 0 {
+		v, ok := s.virtualizeEventID(core.KindVariable, core.DAPID(*body.VariablesReference))
+		if !ok {
+			v = 0
+		}
+		body.VariablesReference = &v
+	}
+	body.LocationReference = nil
+	if body.Source != nil {
+		body.Source.SourceReference = nil
+	}
+}
+
+func (s *managedServer) sanitizeEventBody(evName dap.EventName, typedBody any) json.RawMessage {
+	if typedBody == nil {
+		// Unrecognized custom events are dropped from broadcast payloads so
+		// unvalidated backend IDs can never cross the router boundary.
+		return nil
+	}
+	switch evName {
+	case dap.EventNameStoppedEvent:
+		if body, ok := typedBody.(*dap.StoppedEventBody); ok {
+			s.sanitizeStoppedEvent(body)
+		}
+	case dap.EventNameContinuedEvent:
+		if body, ok := typedBody.(*dap.ContinuedEventBody); ok {
+			v, _ := s.virtualizeEventID(core.KindThread, core.DAPID(body.ThreadId))
+			body.ThreadId = v
+		}
+	case dap.EventNameThreadEvent:
+		if body, ok := typedBody.(*dap.ThreadEventBody); ok {
+			v, _ := s.virtualizeEventID(core.KindThread, core.DAPID(body.ThreadId))
+			body.ThreadId = v
+		}
+	case dap.EventNameOutputEvent:
+		if body, ok := typedBody.(*dap.OutputEventBody); ok {
+			s.sanitizeOutputEvent(body)
+		}
+	case dap.EventNameBreakpointEvent:
+		if body, ok := typedBody.(*dap.BreakpointEventBody); ok {
+			body.Breakpoint.ID = s.virtualizeEventIDPtr(core.KindBreakpoint, body.Breakpoint.ID)
+			if body.Breakpoint.Source != nil {
+				body.Breakpoint.Source.SourceReference = nil
+			}
+		}
+	case dap.EventNameInvalidatedEvent:
+		if body, ok := typedBody.(*dap.InvalidatedEventBody); ok {
+			body.ThreadId = s.virtualizeEventIDPtr(core.KindThread, body.ThreadId)
+			body.StackFrameId = s.virtualizeEventIDPtr(core.KindFrame, body.StackFrameId)
+		}
+	case dap.EventNameLoadedSourceEvent:
+		if body, ok := typedBody.(*dap.LoadedSourceEventBody); ok {
+			body.Source.SourceReference = nil
+		}
+	}
+	sanitized, err := json.Marshal(typedBody)
+	if err != nil {
+		return nil
+	}
+	return sanitized
 }
 
 func (s *managedServer) tombstoneInvalidatedAreas(areas []dap.InvalidatedAreas) {
@@ -803,6 +907,70 @@ func (r *Router) BumpEpoch(serverID core.ServerID) (core.Epoch, error) {
 	srv.stoppedVID = 0
 	srv.hasStoppedDAP = false
 	srv.mu.Unlock()
+	return epoch, nil
+}
+
+// Respawn shuts down serverID's current adapter transport, advances its epoch
+// (tombstoning all previous handles with core.ErrStaleEpoch), and spawns a
+// replacement backend under the same ServerID without disturbing sibling servers.
+func (r *Router) Respawn(ctx context.Context, serverID core.ServerID, b adapter.Backend, stderr io.Writer) (core.Epoch, error) {
+	r.mu.Lock()
+	oldSrv, ok := r.servers[serverID]
+	if !ok {
+		r.mu.Unlock()
+		return 0, fmt.Errorf("%w: %d", core.ErrUnknownServer, serverID)
+	}
+	r.mu.Unlock()
+
+	dctx, cancel := context.WithTimeout(ctx, cancelTimeout)
+	discDone := make(chan struct{})
+	term := true
+	go func() {
+		defer close(discDone)
+		_, _ = oldSrv.sendAndWait(dctx, string(dap.CommandDisconnectRequest), dap.DisconnectArguments{
+			TerminateDebuggee: &term,
+		})
+	}()
+	select {
+	case <-discDone:
+	case <-dctx.Done():
+	}
+	cancel()
+
+	oldSrv.closeTransport()
+	<-discDone
+
+	r.mu.Lock()
+	cur, ok := r.servers[serverID]
+	if !ok || cur != oldSrv {
+		r.mu.Unlock()
+		return 0, fmt.Errorf("%w: server %d", ErrServerNotLive, serverID)
+	}
+	epoch, err := r.table.BumpEpoch(serverID)
+	r.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+
+	rwc, err := b.Spawn(ctx, stderr)
+	if err != nil {
+		oldSrv.mu.Lock()
+		oldSrv.phase = PhaseCrashed
+		oldSrv.epoch = epoch
+		oldSrv.lastErr = err.Error()
+		oldSrv.mu.Unlock()
+		return epoch, err
+	}
+
+	r.mu.Lock()
+	if _, stillPresent := r.servers[serverID]; !stillPresent {
+		r.mu.Unlock()
+		_ = rwc.Close()
+		_ = b.Close()
+		return epoch, fmt.Errorf("%w: server %d", ErrServerNotLive, serverID)
+	}
+	r.servers[serverID] = newManagedServer(r, serverID, epoch, b, rwc)
+	r.mu.Unlock()
 	return epoch, nil
 }
 

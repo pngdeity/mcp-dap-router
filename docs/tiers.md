@@ -56,29 +56,38 @@ verifies compiled constants and behaviors at test time.
   - `dapwire`: `Content-Length` framing, typed envelope/request/response helpers,
     mutex-serialized writes.
   - `adapter`: clean `Spawn(ctx, stderr) (io.ReadWriteCloser, error)` + idempotent
-    `Close()` contract for GDB (14/15 and 16+/18+ launch ordering), Delve
-    (loopback-only TCP), Bash (`shell-debug-adapter` and `vscode-bash-debug`),
-    `.NET` (`netcoredbg`), and `PipeBackend`.
+    `Close()` contract with per-session `Cwd` support for GDB (14/15 and 16+/18+
+    launch ordering), Delve (loopback-only TCP + `ResolveDelvePath`), Bash
+    (`shell-debug-adapter` and `vscode-bash-debug`), `.NET` (`netcoredbg`), and
+    `PipeBackend`.
   - `router`: atomic `pending[seq]` custody transport (`BoundaryCustodyFixed`),
     single draining reader pump (`OutboxDrains`), per-server epoch/isolation
-    management (`CrossServerIsolation`), best-effort `cancel` on timeout.
+    management (`CrossServerIsolation`), in-place `Respawn` with epoch bump,
+    sanitized/virtualized `RouterEvent.Body`, and best-effort `cancel` on timeout.
   - `workflow`: shared agent-ergonomic macro-operations (`Launch`, `Attach`,
-    `Core`, `Context`, `Step`, `Continue`, `Pause`, `Evaluate`, `SetBreakpoints`,
-    `SetVariable`, `Info`, `SetExceptionBreakpoints`, `ExceptionInfo`,
-    `Disassemble`, `Stop`, `ListSessions`), virtualized `HitBreakpointIDs`,
-    `FlexInt`, `OutputEvent` capture, and `PresentationHint` formatting.
-  - `mcp`: thin MCP server with 16 session-explicit tools, 2 prompts, and
-    write-serialized `SerializedConn` / `NotifyTransport` emitting
+    `Core`, `Context` with source snippets, `Variables`, `Step`, `Continue`,
+    `Pause`, `Evaluate`, `SetBreakpoints`, `SetVariable`, `Info`,
+    `SetExceptionBreakpoints`, `ExceptionInfo`, `Disassemble`, `Restart`,
+    `Stop`, `ListSessions`), virtualized `HitBreakpointIDs`, `FlexInt`,
+    `OutputEvent` capture, and `PresentationHint` formatting.
+  - `mcp`: thin MCP server with 18 session-explicit tools, 2 prompts,
+    per-`ServerSession` ownership isolation, and write-serialized
+    `SerializedConn` / `NotifyTransport` emitting sanitized
     `notifications/dap/event`.
   - `daemon`: Unix-socket (`0600`) newline-delimited JSON-RPC 2.0 server,
-    client, and detached `EnsureRunning` auto-spawn helper powering `cmd/dapctl`.
+    client (honoring context deadlines), and detached `EnsureRunning` auto-spawn
+    helper powering `cmd/dapctl` (`//go:build unix` until after v1.0).
 - **Binaries & skill:** `cmd/mcp-dap-router` (MCP stdio default + `--daemon`),
-  `cmd/dapctl` (full CLI parity with auto-spawn), and `skills/dapctl/SKILL.md`.
+  `cmd/dapctl` (full CLI parity with auto-spawn, `--cwd`, `--timeout`,
+  `--frame 0` forwarding, `vars`, `restart`), and `skills/dapctl/SKILL.md`.
 - **Tests:** custody defect/fix regression (`custody_test.go`), cross-server
-  isolation & stale epochs (`isolation_test.go`), hang timeout & crash unblocking
-  (`timeout_test.go`), concurrent MCP frame serialization (`connection_test.go`),
-  Unix-socket round-trip & auto-spawn (`daemon_test.go`), capability gating
-  (`capabilities_test.go`), live GDB 18.1 single- and multi-session E2E
-  (`e2e_gdb_test.go`), live `.NET 10` (`netcoredbg`) single-session, exception,
-  and polyglot GDB+`.NET` multi-session isolation E2E (`e2e_dotnet_test.go`),
-  and deterministic Bash workflow tests (`e2e_bash_test.go`).
+  isolation, event sanitization, `Respawn`, & stale epochs (`isolation_test.go`),
+  hang timeout & crash unblocking (`timeout_test.go`), concurrent MCP frame
+  serialization & multi-client ownership isolation (`connection_test.go`),
+  Unix-socket round-trip, deadline & auto-spawn (`daemon_test.go`), capability
+  gating (`capabilities_test.go`), `cmd/dapctl` & `cmd/mcp-dap-router` tests,
+  live GDB single-/multi-session/attach/restart E2E (`e2e_gdb_test.go`), live
+  Delve single-session/variables/restart E2E (`e2e_delve_test.go`), live
+  `.NET 10` (`netcoredbg`) single-session, variables, exception, and polyglot
+  GDB+`.NET` multi-session isolation E2E (`e2e_dotnet_test.go`), and Bash
+  workflow + real subprocess stdio E2E tests (`e2e_bash_test.go`).

@@ -13,6 +13,8 @@ Use `dapctl` when you need stateful interactive stepping, live process attach, n
 - **VirtualIDs only:** Every `sessionId`, `threadId`, `frameId`, `variablesReference`, and breakpoint ID returned by `dapctl` is virtualized and epoch-scoped. Always pass those IDs back verbatim.
 - **JSON piping:** Pass `--json` and pipe through `jq` to extract fields cleanly without flooding context.
 - **Capabilities first:** Run `dapctl info --session <id> --type capabilities` before calling `exception-bp`, `exception-info`, or `disassemble`.
+- **Relative paths & timeouts:** `launch`, `attach`, `core`, and `bp` resolve relative paths against your caller cwd (override with `--cwd` on `launch`), and RPC calls default to `--timeout 60s`.
+- **Nested inspection & restart:** Use `dapctl vars --session <id> --ref <ref>` to expand `[ref N]` structs/arrays/objects, and `dapctl restart --session <id>` to relaunch in place (bumping the epoch so prior handles fail with `ErrStaleEpoch`).
 - **Clean up:** Call `dapctl stop --session <id>` per session and `dapctl shutdown` when done.
 
 ## Single-session `.NET` example
@@ -43,4 +45,4 @@ dapctl shutdown
 
 ## Subcommands
 
-`launch`, `attach`, `core`, `sessions`, `context`, `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`, `exception-info`, `disassemble`, `stop`, `shutdown`, `daemon`.
+`launch`, `attach`, `core`, `sessions`, `context`, `vars`, `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `exception-bp`, `exception-info`, `disassemble`, `restart`, `stop`, `shutdown`, `daemon`.

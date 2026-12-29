@@ -1,6 +1,6 @@
 // Package contract binds the Tier 2 formal proof to the implementation.
 //
-// verify/z3/id_mapping.py proves the id-translation obligations of handoff.md
+// verify/z3/id_mapping.py proves the Tier 2 id-translation obligations
 // over an abstract model of the allocator in internal/core/ids.go: that
 // (ServerID, DAPID) -> VirtualID is injective, that it is exactly reversible,
 // and that the counter discipline making it so is monotonic and never

@@ -3,13 +3,16 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pngdeity/mcp-dap-router/internal/core"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/adapter"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/dapwire"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
@@ -188,5 +191,137 @@ func TestBashWorkflowArgsAndLifecycle(t *testing.T) {
 	})
 	if err != nil || !stepRes.Terminated {
 		t.Fatalf("Step to termination: res=%+v err=%v", stepRes, err)
+	}
+}
+
+func TestBashBackendRealSubprocessStdioEndToEnd(t *testing.T) {
+	// Compile a tiny stdio DAP adapter binary so BashBackend.Spawn/Close run
+	// against real OS pipes and subprocess lifecycle management in CI.
+	dir := t.TempDir()
+	helperSrc := filepath.Join(dir, "main.go")
+	helperBin := filepath.Join(dir, "fake-bash-dap")
+	const code = `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+)
+
+func writeMsg(m map[string]any) {
+	b, _ := json.Marshal(m)
+	fmt.Fprintf(os.Stdout, "Content-Length: %d\r\n\r\n%s", len(b), b)
+}
+
+func main() {
+	r := bufio.NewReader(os.Stdin)
+	seq := 0
+	next := func() int { seq++; return seq }
+	for {
+		n := -1
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+				v, _ := strconv.Atoi(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]))
+				n = v
+			}
+		}
+		if n < 0 {
+			return
+		}
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return
+		}
+		var req struct {
+			Seq     int    ` + "`json:\"seq\"`" + `
+			Command string ` + "`json:\"command\"`" + `
+		}
+		_ = json.Unmarshal(buf, &req)
+		switch req.Command {
+		case "initialize":
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true, "body": map[string]any{"supportsConfigurationDoneRequest": true}})
+			writeMsg(map[string]any{"seq": next(), "type": "event", "event": "initialized"})
+		case "configurationDone":
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true})
+			writeMsg(map[string]any{"seq": next(), "type": "event", "event": "stopped", "body": map[string]any{"reason": "entry", "threadId": 1}})
+		case "stackTrace":
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true, "body": map[string]any{"stackFrames": []map[string]any{{"id": 1, "name": "hello.sh", "line": 4, "column": 1}}}})
+		case "scopes":
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true, "body": map[string]any{"scopes": []map[string]any{{"name": "Locals", "variablesReference": 10}}}})
+		case "variables":
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true, "body": map[string]any{"variables": []map[string]any{{"name": "sum", "value": "42", "type": "string"}}}})
+		case "evaluate":
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true, "body": map[string]any{"result": "42", "type": "string"}})
+		case "disconnect":
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true})
+			return
+		default:
+			writeMsg(map[string]any{"seq": next(), "type": "response", "request_seq": req.Seq, "command": req.Command, "success": true})
+		}
+	}
+}
+`
+	if err := os.WriteFile(helperSrc, []byte(code), 0o600); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+	if out, err := exec.Command("go", "build", "-o", helperBin, helperSrc).CombinedOutput(); err != nil {
+		t.Fatalf("build fake bash dap helper: %v\n%s", err, out)
+	}
+
+	r := router.New()
+	svc := New(r, nil)
+	defer r.CloseAll(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	res, err := svc.Launch(ctx, LaunchParams{
+		Debugger:       "bash",
+		Mode:           "source",
+		Path:           filepath.Join(dir, "hello.sh"),
+		BashBinaryPath: helperBin,
+		StopOnEntry:    true,
+		FullContext:    true,
+	})
+	if err != nil {
+		t.Fatalf("Launch bash subprocess: %v", err)
+	}
+	if res.Context == nil || len(res.Context.Scopes) == 0 {
+		t.Fatalf("expected scopes from subprocess adapter, got %+v", res)
+	}
+	oldFrame := FlexInt(res.TopFrame.ID)
+	varsRes, err := svc.Variables(ctx, VariablesParams{
+		SessionID:          FlexInt(res.SessionID),
+		VariablesReference: FlexInt(res.Context.Scopes[0].VariablesReference),
+	})
+	if err != nil || len(varsRes.Variables) == 0 || varsRes.Variables[0].Value != "42" {
+		t.Fatalf("Variables: res=%+v err=%v", varsRes, err)
+	}
+
+	restarted, err := svc.Restart(ctx, RestartParams{SessionID: FlexInt(res.SessionID)})
+	if err != nil || restarted.Epoch <= res.Epoch {
+		t.Fatalf("Restart: res=%+v err=%v", restarted, err)
+	}
+	if _, err := svc.Evaluate(ctx, EvaluateParams{
+		SessionID:  FlexInt(res.SessionID),
+		Expression: "$sum",
+		FrameID:    &oldFrame,
+	}); !errors.Is(err, core.ErrStaleEpoch) {
+		t.Fatalf("expected ErrStaleEpoch after bash Restart, got %v", err)
+	}
+	if _, err := svc.Stop(ctx, StopParams{SessionID: FlexInt(res.SessionID)}); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }

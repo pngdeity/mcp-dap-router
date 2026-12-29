@@ -4,11 +4,13 @@
 package workflow
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -37,6 +39,7 @@ type LaunchParams struct {
 	Debugger        string           `json:"debugger,omitempty"`
 	Mode            string           `json:"mode"`
 	Path            string           `json:"path"`
+	Cwd             string           `json:"cwd,omitempty"`
 	Args            []string         `json:"args,omitempty"`
 	Breakpoints     []BreakpointSpec `json:"breakpoints,omitempty"`
 	StopOnEntry     bool             `json:"stopOnEntry,omitempty"`
@@ -118,7 +121,7 @@ type BreakpointParams struct {
 	SessionID FlexInt  `json:"sessionId"`
 	File      string   `json:"file,omitempty"`
 	Lines     []int    `json:"lines,omitempty"`
-	Functions []string `json:"functions,omitempty"`
+	Functions []string `json:"functions,omitzero"`
 }
 
 // SetVariableParams mutates a variable inside a virtualized variable container.
@@ -143,12 +146,13 @@ type StopParams struct {
 
 // FrameView is a client-visible stack frame carrying only VirtualIDs.
 type FrameView struct {
-	ID     core.VirtualID `json:"id"`
-	Name   string         `json:"name"`
-	File   string         `json:"file,omitempty"`
-	Line   int64          `json:"line"`
-	Column int64          `json:"column"`
-	Subtle bool           `json:"subtle,omitempty"`
+	ID      core.VirtualID `json:"id"`
+	Name    string         `json:"name"`
+	File    string         `json:"file,omitempty"`
+	Line    int64          `json:"line"`
+	Column  int64          `json:"column"`
+	Subtle  bool           `json:"subtle,omitempty"`
+	Snippet []string       `json:"snippet,omitempty"`
 }
 
 // VariableView is a client-visible variable carrying only VirtualIDs.
@@ -195,6 +199,15 @@ func (c *ContextResult) FormatText() string {
 				note = " (runtime)"
 			}
 			fmt.Fprintf(&b, "  [frame %d] %s%s%s\n", f.ID, f.Name, loc, note)
+		}
+		for _, f := range c.Frames {
+			if len(f.Snippet) > 0 {
+				fmt.Fprintf(&b, "\nSource (%s:%d):\n", f.File, f.Line)
+				for _, sl := range f.Snippet {
+					fmt.Fprintf(&b, "  %s\n", sl)
+				}
+				break
+			}
 		}
 	}
 	for _, sc := range c.Scopes {
@@ -274,6 +287,12 @@ func (s *StopResult) FormatText() string {
 			fmt.Fprintf(&b, " at [frame %d] %s", s.TopFrame.ID, s.TopFrame.Name)
 			if s.TopFrame.File != "" {
 				fmt.Fprintf(&b, " (%s:%d)", s.TopFrame.File, s.TopFrame.Line)
+			}
+			if len(s.TopFrame.Snippet) > 0 {
+				b.WriteString("\nSource:\n")
+				for _, sl := range s.TopFrame.Snippet {
+					fmt.Fprintf(&b, "  %s\n", sl)
+				}
 			}
 		}
 	}
@@ -439,17 +458,66 @@ func (r *DisassembleResult) FormatText() string {
 	return b.String()
 }
 
+// VariablesParams requests child variables for a virtualized variablesReference.
+type VariablesParams struct {
+	SessionID          FlexInt `json:"sessionId"`
+	VariablesReference FlexInt `json:"variablesReference"`
+	Filter             string  `json:"filter,omitempty"`
+	Start              FlexInt `json:"start,omitempty"`
+	Count              FlexInt `json:"count,omitempty"`
+}
+
+// VariablesResult holds expanded child variables with virtualized references.
+type VariablesResult struct {
+	SessionID          core.ServerID  `json:"sessionId"`
+	VariablesReference core.VirtualID `json:"variablesReference"`
+	Variables          []VariableView `json:"variables"`
+}
+
+// FormatText renders VariablesResult concisely.
+func (r *VariablesResult) FormatText() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session %d variables [ref %d] (%d):", r.SessionID, r.VariablesReference, len(r.Variables))
+	for _, v := range r.Variables {
+		typ := ""
+		if v.Type != "" {
+			typ = " (" + v.Type + ")"
+		}
+		hint := ""
+		if v.Hint != "" {
+			hint = " [" + v.Hint + "]"
+		}
+		ref := ""
+		if v.VariablesReference != 0 {
+			ref = fmt.Sprintf(" [ref %d]", v.VariablesReference)
+		}
+		fmt.Fprintf(&b, "\n  %s%s = %s%s%s", v.Name, typ, v.Value, hint, ref)
+	}
+	return b.String()
+}
+
+// RestartParams restarts a launched session in place, bumping its epoch.
+type RestartParams struct {
+	SessionID   FlexInt `json:"sessionId"`
+	FullContext bool    `json:"fullContext,omitempty"`
+}
+
 type sessionMeta struct {
-	mode    string
-	program string
-	lineBPs map[string][]int
-	funcBPs []string
+	mode                string
+	program             string
+	backendCfg          BackendConfig
+	launchCmd           string
+	launchArgs          map[string]any
+	explicitStopOnEntry bool
+	lineBPs             map[string][]int
+	funcBPs             []string
 }
 
 // BackendConfig carries resolved backend options into a BackendFactory.
 type BackendConfig struct {
 	Debugger        string
 	Mode            string
+	Cwd             string
 	ProcessID       int
 	GDBPath         string
 	DelvePath       string
@@ -512,18 +580,20 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 		if runtime.GOOS == "linux" && (cfg.Mode == "attach" || cfg.Mode == "core") && cfg.ProcessID > 0 {
 			sysroot = fmt.Sprintf("/proc/%d/root", cfg.ProcessID)
 		}
-		return &adapter.GDBBackend{GDBPath: gdbPath, Sysroot: sysroot}, nil
+		return &adapter.GDBBackend{GDBPath: gdbPath, Sysroot: sysroot, Cwd: cfg.Cwd}, nil
 	case "delve", "dlv":
-		return &adapter.DelveBackend{DelvePath: cfg.DelvePath, Port: cfg.Port}, nil
+		return &adapter.DelveBackend{DelvePath: cfg.DelvePath, Port: cfg.Port, Cwd: cfg.Cwd}, nil
 	case "bash", "sh":
 		return &adapter.BashBackend{
 			BinaryPath:  cfg.BashBinaryPath,
 			AdapterPath: cfg.BashAdapterPath,
 			NodePath:    cfg.NodePath,
+			Cwd:         cfg.Cwd,
 		}, nil
 	case "dotnet", "netcoredbg", "coreclr", "csharp", "cs":
 		return &adapter.NetCoreDbgBackend{
 			NetCoreDbgPath: cfg.NetCoreDbgPath,
+			Cwd:            cfg.Cwd,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, delve, bash, or dotnet)", cfg.Debugger)
@@ -557,9 +627,25 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 	if p.Path == "" {
 		return nil, fmt.Errorf("path is required for launch")
 	}
-	b, err := s.factory(BackendConfig{
+	if p.Cwd != "" {
+		if !filepath.IsAbs(p.Path) {
+			p.Path = filepath.Join(p.Cwd, p.Path)
+		}
+		if len(p.Breakpoints) > 0 {
+			resolved := make([]BreakpointSpec, len(p.Breakpoints))
+			copy(resolved, p.Breakpoints)
+			for i := range resolved {
+				if resolved[i].File != "" && !filepath.IsAbs(resolved[i].File) {
+					resolved[i].File = filepath.Join(p.Cwd, resolved[i].File)
+				}
+			}
+			p.Breakpoints = resolved
+		}
+	}
+	bCfg := BackendConfig{
 		Debugger:        p.Debugger,
 		Mode:            p.Mode,
+		Cwd:             p.Cwd,
 		GDBPath:         p.GDBPath,
 		DelvePath:       p.DelvePath,
 		Port:            p.Port,
@@ -567,7 +653,8 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 		BashAdapterPath: p.BashAdapterPath,
 		NodePath:        p.NodePath,
 		NetCoreDbgPath:  p.NetCoreDbgPath,
-	})
+	}
+	b, err := s.factory(bCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +663,7 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 	if err != nil {
 		return nil, err
 	}
-	return s.startSession(ctx, b, p.Mode, p.Path, "launch", args, p.Breakpoints, p.StopOnEntry, p.FullContext)
+	return s.startSession(ctx, b, bCfg, p.Mode, p.Path, "launch", args, p.Breakpoints, p.StopOnEntry, p.FullContext)
 }
 
 // Attach starts a new session attached to an existing process ID.
@@ -586,7 +673,7 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 	if p.ProcessID <= 0 {
 		return nil, fmt.Errorf("processId must be > 0")
 	}
-	b, err := s.factory(BackendConfig{
+	bCfg := BackendConfig{
 		Debugger:       p.Debugger,
 		Mode:           "attach",
 		ProcessID:      p.ProcessID.Int(),
@@ -594,7 +681,8 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 		DelvePath:      p.DelvePath,
 		Port:           p.Port,
 		NetCoreDbgPath: p.NetCoreDbgPath,
-	})
+	}
+	b, err := s.factory(bCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +691,7 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 	if err != nil {
 		return nil, err
 	}
-	return s.startSession(ctx, b, "attach", p.Path, "attach", args, p.Breakpoints, p.StopOnEntry, p.FullContext)
+	return s.startSession(ctx, b, bCfg, "attach", p.Path, "attach", args, p.Breakpoints, p.StopOnEntry, p.FullContext)
 }
 
 // Core opens a core dump in a new debug session.
@@ -613,13 +701,14 @@ func (s *Service) Core(ctx context.Context, p CoreParams) (*StopResult, error) {
 	if p.CoreFilePath == "" {
 		return nil, fmt.Errorf("coreFilePath is required")
 	}
-	b, err := s.factory(BackendConfig{
+	bCfg := BackendConfig{
 		Debugger:  p.Debugger,
 		Mode:      "core",
 		ProcessID: p.ProcessID.Int(),
 		GDBPath:   p.GDBPath,
 		DelvePath: p.DelvePath,
-	})
+	}
+	b, err := s.factory(bCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -627,12 +716,13 @@ func (s *Service) Core(ctx context.Context, p CoreParams) (*StopResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.startSession(ctx, b, "core", p.Path, b.CoreRequestType(), args, nil, true, p.FullContext)
+	return s.startSession(ctx, b, bCfg, "core", p.Path, b.CoreRequestType(), args, nil, true, p.FullContext)
 }
 
 func (s *Service) startSession(
 	ctx context.Context,
 	b adapter.Backend,
+	bCfg BackendConfig,
 	mode, program, launchCmd string,
 	launchArgs map[string]any,
 	bps []BreakpointSpec,
@@ -654,12 +744,35 @@ func (s *Service) startSession(
 
 	s.mu.Lock()
 	s.meta[sid] = &sessionMeta{
-		mode:    mode,
-		program: program,
-		lineBPs: make(map[string][]int),
+		mode:                mode,
+		program:             program,
+		backendCfg:          bCfg,
+		launchCmd:           launchCmd,
+		launchArgs:          launchArgs,
+		explicitStopOnEntry: explicitStopOnEntry,
+		lineBPs:             make(map[string][]int),
 	}
 	s.mu.Unlock()
 
+	res, err := s.handshakeSession(ctx, sid, epoch, b, mode, launchCmd, launchArgs, bps, explicitStopOnEntry, fullContext)
+	if err != nil {
+		return nil, err
+	}
+	cleanup = false
+	res.AdapterID = b.AdapterID()
+	return res, nil
+}
+
+func (s *Service) handshakeSession(
+	ctx context.Context,
+	sid core.ServerID,
+	epoch core.Epoch,
+	b adapter.Backend,
+	mode, launchCmd string,
+	launchArgs map[string]any,
+	bps []BreakpointSpec,
+	explicitStopOnEntry, fullContext bool,
+) (*StopResult, error) {
 	initCursor, err := s.router.EventCursor(sid)
 	if err != nil {
 		return nil, err
@@ -732,10 +845,56 @@ func (s *Service) startSession(
 			return nil, err
 		}
 	}
-
-	cleanup = false
 	res.AdapterID = b.AdapterID()
 	return res, nil
+}
+
+// Restart tears down a launched session's adapter, bumps its epoch in core.Table
+// (invalidating all prior handles with core.ErrStaleEpoch), spawns a fresh adapter,
+// and re-applies the session's tracked breakpoints.
+func (s *Service) Restart(ctx context.Context, p RestartParams) (*StopResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	m := s.meta[sid]
+	if m == nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %d", core.ErrUnknownServer, sid)
+	}
+	mode := m.mode
+	bCfg := m.backendCfg
+	launchCmd := m.launchCmd
+	launchArgs := m.launchArgs
+	explicitStop := m.explicitStopOnEntry
+	var savedBPs []BreakpointSpec
+	for file, lines := range m.lineBPs {
+		for _, ln := range lines {
+			savedBPs = append(savedBPs, BreakpointSpec{File: file, Line: FlexInt(ln)})
+		}
+	}
+	for _, fn := range m.funcBPs {
+		savedBPs = append(savedBPs, BreakpointSpec{Function: fn})
+	}
+	s.mu.Unlock()
+
+	if mode == "attach" || mode == "core" {
+		return nil, fmt.Errorf("restart is only supported for launched sessions (session %d is %s)", sid, mode)
+	}
+
+	b, err := s.factory(bCfg)
+	if err != nil {
+		return nil, err
+	}
+	epoch, err := s.router.Respawn(ctx, sid, b, s.stderr)
+	if err != nil {
+		return nil, err
+	}
+	return s.handshakeSession(ctx, sid, epoch, b, mode, launchCmd, launchArgs, savedBPs, explicitStop, p.FullContext)
 }
 
 func (s *Service) beginLaunchAndAwaitInit(
@@ -1074,6 +1233,14 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 		}
 		targetDAPFrame = b.DAP
 		haveTarget = true
+		for i := range res.Frames {
+			if res.Frames[i].ID == core.VirtualID(p.FrameID.Int64()) {
+				res.Frames[i].Snippet = readSourceSnippet(res.Frames[i].File, res.Frames[i].Line, 3)
+				break
+			}
+		}
+	} else if len(res.Frames) > 0 {
+		res.Frames[0].Snippet = readSourceSnippet(res.Frames[0].File, res.Frames[0].Line, 3)
 	}
 
 	// Skip scopes/variables when only 1 frame was requested for compact summary.
@@ -1085,6 +1252,119 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 		res.Scopes = s.fetchScopes(ctx, sid, targetDAPFrame)
 	}
 	return res, nil
+}
+
+const (
+	maxSnippetFileBytes = 2 << 20
+	maxSnippetLineLen   = 200
+)
+
+func readSourceSnippet(path string, line int64, radius int) []string {
+	if path == "" || line <= 0 || radius < 0 {
+		return nil
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || st.Size() > maxSnippetFileBytes {
+		return nil
+	}
+	// #nosec G304 -- reads the debugged source file reported by DAP stackFrame.source.path.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	start := line - int64(radius)
+	if start < 1 {
+		start = 1
+	}
+	end := line + int64(radius)
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 256*1024)
+	var out []string
+	var cur int64
+	for sc.Scan() {
+		cur++
+		if cur < start {
+			continue
+		}
+		if cur > end {
+			break
+		}
+		text := sc.Text()
+		if len(text) > maxSnippetLineLen {
+			text = text[:maxSnippetLineLen] + "..."
+		}
+		marker := "  "
+		if cur == line {
+			marker = "> "
+		}
+		out = append(out, fmt.Sprintf("%s%d: %s", marker, cur, text))
+	}
+	return out
+}
+
+// Variables expands child variables for a virtualized variablesReference container.
+func (s *Service) Variables(ctx context.Context, p VariablesParams) (*VariablesResult, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	sid, err := toServerID(p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	refVID := core.VirtualID(p.VariablesReference.Int64())
+	b, err := s.router.Resolve(refVID, core.KindVariable)
+	if err != nil {
+		return nil, err
+	}
+	if b.Server != sid {
+		return nil, fmt.Errorf("variable handle %d belongs to session %d, not %d", refVID, b.Server, sid)
+	}
+	args := dap.VariablesArguments{
+		VariablesReference: int32(b.DAP),
+	}
+	switch p.Filter {
+	case "":
+	case string(dap.VariablesArgumentsFilterIndexed), string(dap.VariablesArgumentsFilterNamed):
+		args.Filter = dap.VariablesArgumentsFilter(p.Filter)
+	default:
+		return nil, fmt.Errorf("invalid variables filter %q (expected indexed or named)", p.Filter)
+	}
+	if p.Start > 0 {
+		args.Start = ptr(p.Start.Int64())
+	}
+	if p.Count > 0 {
+		args.Count = ptr(p.Count.Int64())
+	}
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandVariablesRequest), args)
+	if err != nil {
+		return nil, err
+	}
+	body, err := dapwire.DecodeBody[dap.VariablesResponseBody](resp.Envelope)
+	if err != nil {
+		return nil, err
+	}
+	vars := make([]VariableView, 0, len(body.Variables))
+	for _, v := range body.Variables {
+		vv := VariableView{
+			Name:  v.Name,
+			Value: v.Value,
+			Type:  v.Type,
+			Hint:  formatVarHint(v.PresentationHint),
+		}
+		if v.VariablesReference > 0 {
+			if childVID, cerr := s.router.Virtualize(sid, core.KindVariable, core.DAPID(v.VariablesReference)); cerr == nil {
+				vv.VariablesReference = childVID
+			}
+		}
+		vars = append(vars, vv)
+	}
+	return &VariablesResult{
+		SessionID:          sid,
+		VariablesReference: refVID,
+		Variables:          vars,
+	}, nil
 }
 
 // Step performs step over/in/out and waits for the resulting stop or termination.
@@ -1276,7 +1556,7 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 		}
 	}
 
-	if len(p.Functions) > 0 {
+	if p.Functions != nil {
 		fbps := make([]dap.FunctionBreakpoint, 0, len(p.Functions))
 		for _, fn := range p.Functions {
 			fbps = append(fbps, dap.FunctionBreakpoint{Name: fn})

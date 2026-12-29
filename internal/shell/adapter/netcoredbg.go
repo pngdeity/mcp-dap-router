@@ -16,6 +16,7 @@ import (
 type NetCoreDbgBackend struct {
 	NetCoreDbgPath string
 	DotNetPath     string
+	Cwd            string
 
 	mu     sync.Mutex
 	stream *procRWC
@@ -108,7 +109,7 @@ func (*NetCoreDbgBackend) LaunchAfterConfiguration() bool { return false }
 func (*NetCoreDbgBackend) CoreRequestType() string { return "attach" }
 
 // LaunchArgs constructs netcoredbg DAP launch arguments for a built .NET assembly (.dll).
-func (*NetCoreDbgBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
+func (b *NetCoreDbgBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
 	if mode == "source" && !strings.HasSuffix(strings.ToLower(programPath), ".dll") {
 		return nil, fmt.Errorf("adapter: netcoredbg does not support 'source' mode; build with 'dotnet build -c Debug' and pass the .dll in 'binary' mode")
 	}
@@ -119,12 +120,16 @@ func (*NetCoreDbgBackend) LaunchArgs(mode, programPath string, stopOnEntry bool,
 	if err != nil {
 		return nil, fmt.Errorf("adapter: abs path %q: %w", programPath, err)
 	}
+	cwd := b.Cwd
+	if cwd == "" {
+		cwd = filepath.Dir(absProgram)
+	}
 	args := map[string]any{
 		"name":        ".NET Launch",
 		"type":        "coreclr",
 		"request":     "launch",
 		"program":     absProgram,
-		"cwd":         filepath.Dir(absProgram),
+		"cwd":         cwd,
 		"stopAtEntry": stopOnEntry,
 		"console":     "internalConsole",
 	}

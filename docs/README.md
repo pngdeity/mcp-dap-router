@@ -1,9 +1,6 @@
 # MCP-to-DAP router: documentation
 
-This directory holds long-form documentation. The two files at the repository
-root are inputs, not outputs: `handoff.md` states the objective and the
-three-tier verification mandate, and `supplement.md` extends it with the
-dynamic-lifecycle requirements. Everything else here is written by the project.
+This directory holds long-form documentation for `mcp-dap-router`.
 
 | Document          | Covers                                                                                                              |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -14,12 +11,11 @@ dynamic-lifecycle requirements. Everything else here is written by the project.
 Tier-specific notes live next to their artefacts rather than here, so they
 cannot drift from the thing they describe:
 
-| Note                                                      | Lives at                   |
-| --------------------------------------------------------- | -------------------------- |
-| Tier 2 proof method, circularity check, negative controls | `verify/z3/README.md`      |
-| Tier 1 lifecycle model bounds and liveness caveats        | `spec/lifecycle/`          |
-| Tier 1 boundary custody model and the H1 defect           | `spec/boundary/`           |
-| Tier 3 imperative shell plan                              | `internal/shell/README.md` |
+| Note                                                      | Lives at              |
+| --------------------------------------------------------- | --------------------- |
+| Tier 2 proof method, circularity check, negative controls | `verify/z3/README.md` |
+| Tier 1 lifecycle model bounds and liveness caveats        | `spec/lifecycle/`     |
+| Tier 1 boundary custody model and the H1 defect           | `spec/boundary/`      |
 
 The single entry point for running everything is `go run ./tools/verify` at the
 root. It takes `-list` to show the checks, `-tier N` and `-name N` to run a

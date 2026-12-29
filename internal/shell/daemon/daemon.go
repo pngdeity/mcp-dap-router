@@ -1,3 +1,5 @@
+//go:build unix
+
 // Package daemon exposes workflow.Service over a private Unix domain socket
 // using newline-delimited JSON-RPC 2.0, enabling the zero-context-tax dapctl CLI
 // to drive the exact same verified router engine as the MCP frontend.
@@ -300,6 +302,8 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return rpcCall(ctx, raw, s.svc.Core)
 	case "context":
 		return rpcCall(ctx, raw, s.svc.Context)
+	case "variables":
+		return rpcCall(ctx, raw, s.svc.Variables)
 	case "step":
 		return rpcCall(ctx, raw, s.svc.Step)
 	case "continue":
@@ -326,6 +330,8 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return rpcCall(ctx, raw, s.svc.ExceptionInfo)
 	case "disassemble":
 		return rpcCall(ctx, raw, s.svc.Disassemble)
+	case "restart":
+		return rpcCall(ctx, raw, s.svc.Restart)
 	case "stop":
 		return rpcCall(ctx, raw, func(c context.Context, p workflow.StopParams) (map[string]string, error) {
 			msg, err := s.svc.Stop(c, p)
@@ -348,6 +354,9 @@ func Call(ctx context.Context, socketPath, method string, params, out any) error
 		return fmt.Errorf("connect daemon %s: %w", socketPath, err)
 	}
 	defer func() { _ = conn.Close() }()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
 
 	var rawParams json.RawMessage
 	if params != nil {

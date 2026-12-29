@@ -1,3 +1,5 @@
+//go:build unix
+
 package daemon
 
 import (
@@ -272,5 +274,38 @@ func TestDaemonInfoAndEnsureRunning(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("daemon did not shut down cleanly")
+	}
+}
+
+func TestCallHonorsContextDeadline(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "silent.sock")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr == nil {
+			accepted <- conn
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = Call(ctx, sock, "ping", nil, nil)
+	elapsed := time.Since(start)
+	if conn := <-accepted; conn != nil {
+		_ = conn.Close()
+	}
+	if err == nil {
+		t.Fatal("expected timeout error from silent daemon")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Call ignored context deadline; took %v", elapsed)
 	}
 }

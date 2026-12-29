@@ -80,6 +80,7 @@ type GDBBackend struct {
 	GDBPath     string
 	ToolLogPath string
 	Sysroot     string
+	Cwd         string
 
 	majorVer int
 	mu       sync.Mutex
@@ -156,16 +157,20 @@ func (g *GDBBackend) LaunchAfterConfiguration() bool {
 }
 
 // LaunchArgs constructs GDB DAP launch arguments.
-func (*GDBBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
+func (g *GDBBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
 	if mode == "source" {
 		return nil, fmt.Errorf("adapter: GDB does not support 'source' mode; compile with -g -O0 and use 'binary'")
 	}
 	if mode != "binary" {
 		return nil, fmt.Errorf("adapter: unsupported launch mode for gdb: %s", mode)
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("adapter: getwd: %w", err)
+	cwd := g.Cwd
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("adapter: getwd: %w", err)
+		}
 	}
 	args := map[string]any{
 		"program":                         programPath,
@@ -248,6 +253,7 @@ func prepareGDBLog(path string) error {
 type DelveBackend struct {
 	DelvePath string
 	Port      string // optional numeric port; empty or "0" selects an ephemeral port
+	Cwd       string
 
 	mu     sync.Mutex
 	stream *procRWC
@@ -255,15 +261,44 @@ type DelveBackend struct {
 
 var _ Backend = (*DelveBackend)(nil)
 
+// ResolveDelvePath locates the dlv executable using explicit configuration,
+// DELVE_PATH, PATH, or a repo-local bin/dlv install.
+func ResolveDelvePath(explicit string) (string, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	if env := os.Getenv("DELVE_PATH"); env != "" {
+		return env, nil
+	}
+	if p, err := exec.LookPath("dlv"); err == nil {
+		return p, nil
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for {
+			cand := filepath.Join(dir, "bin", "dlv")
+			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+				return cand, nil
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return "", fmt.Errorf("adapter: dlv not found; set delvePath, DELVE_PATH, install on PATH, or fetch into bin/dlv")
+}
+
 // Spawn launches Delve in DAP mode on a loopback TCP port.
 func (b *DelveBackend) Spawn(ctx context.Context, stderr io.Writer) (io.ReadWriteCloser, error) {
 	listen, err := delveListenAddress(b.Port)
 	if err != nil {
 		return nil, err
 	}
-	dlvPath := b.DelvePath
-	if dlvPath == "" {
-		dlvPath = "dlv"
+	dlvPath, err := ResolveDelvePath(b.DelvePath)
+	if err != nil {
+		return nil, err
 	}
 	if stderr == nil {
 		stderr = io.Discard
@@ -374,7 +409,7 @@ func (*DelveBackend) LaunchAfterConfiguration() bool { return false }
 func (*DelveBackend) CoreRequestType() string { return "launch" }
 
 // LaunchArgs constructs Delve DAP launch arguments.
-func (*DelveBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
+func (b *DelveBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
 	var dlvMode string
 	switch mode {
 	case "source":
@@ -389,6 +424,9 @@ func (*DelveBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, prog
 		"mode":        dlvMode,
 		"program":     programPath,
 		"stopOnEntry": stopOnEntry,
+	}
+	if b.Cwd != "" {
+		args["cwd"] = b.Cwd
 	}
 	if len(programArgs) > 0 {
 		args["args"] = programArgs
@@ -450,6 +488,7 @@ type BashBackend struct {
 	CatPath     string
 	MkfifoPath  string
 	PkillPath   string
+	Cwd         string
 
 	mu     sync.Mutex
 	stream *procRWC
@@ -535,6 +574,9 @@ func (b *BashBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pro
 			"program":     programPath,
 			"stopOnEntry": stopOnEntry,
 		}
+		if b.Cwd != "" {
+			args["cwd"] = b.Cwd
+		}
 		if len(programArgs) > 0 {
 			args["args"] = programArgs
 		}
@@ -565,6 +607,9 @@ func (b *BashBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, pro
 		"pathPkill":    pkillPath,
 		"terminalKind": "debugConsole",
 	}
+	if b.Cwd != "" {
+		args["cwd"] = b.Cwd
+	}
 	if stopOnEntry {
 		args["stopOnEntry"] = true
 	}
@@ -588,6 +633,7 @@ func (*BashBackend) AttachArgs(_ int, _ string, _ bool) (map[string]any, error) 
 type PipeBackend struct {
 	RWC            io.ReadWriteCloser
 	ID             string
+	Cwd            string
 	LaunchAfterCfg bool
 	OnClose        func() error
 	mu             sync.Mutex
@@ -639,13 +685,17 @@ func (p *PipeBackend) LaunchAfterConfiguration() bool { return p.LaunchAfterCfg 
 func (*PipeBackend) CoreRequestType() string { return "launch" }
 
 // LaunchArgs constructs generic launch arguments for test adapters.
-func (*PipeBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
-	return map[string]any{
+func (p *PipeBackend) LaunchArgs(mode, programPath string, stopOnEntry bool, programArgs []string) (map[string]any, error) {
+	args := map[string]any{
 		"mode":        mode,
 		"program":     programPath,
 		"stopOnEntry": stopOnEntry,
 		"args":        programArgs,
-	}, nil
+	}
+	if p.Cwd != "" {
+		args["cwd"] = p.Cwd
+	}
+	return args, nil
 }
 
 // AttachArgs constructs generic attach arguments for test adapters.

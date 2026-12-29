@@ -192,3 +192,53 @@ func TestNetCoreDbgBackendArgsAndResolution(t *testing.T) {
 		t.Fatalf("ResolveNetCoreDbgPath env: got=%q err=%v", got, err)
 	}
 }
+
+func TestBackendCwdOverridesAndResolveDelvePath(t *testing.T) {
+	const customCwd = "/tmp/custom-workdir"
+
+	g := &GDBBackend{Cwd: customCwd}
+	gArgs, err := g.LaunchArgs("binary", "/a.out", false, nil)
+	if err != nil || gArgs["cwd"] != customCwd {
+		t.Fatalf("GDB Cwd: got=%#v err=%v", gArgs, err)
+	}
+
+	d := &DelveBackend{Cwd: customCwd}
+	dArgs, err := d.LaunchArgs("binary", "/app", false, nil)
+	if err != nil || dArgs["cwd"] != customCwd {
+		t.Fatalf("Delve Cwd: got=%#v err=%v", dArgs, err)
+	}
+
+	bNode := &BashBackend{Cwd: customCwd}
+	bnArgs, err := bNode.LaunchArgs("source", "/s.sh", false, nil)
+	if err != nil || bnArgs["cwd"] != customCwd {
+		t.Fatalf("Bash node Cwd: got=%#v err=%v", bnArgs, err)
+	}
+
+	bGo := &BashBackend{BinaryPath: "/mock/sda", Cwd: customCwd}
+	bgArgs, err := bGo.LaunchArgs("source", "/s.sh", false, nil)
+	if err != nil || bgArgs["cwd"] != customCwd {
+		t.Fatalf("Bash go Cwd: got=%#v err=%v", bgArgs, err)
+	}
+
+	n := &NetCoreDbgBackend{Cwd: customCwd}
+	nArgs, err := n.LaunchArgs("binary", "/tmp/app/HelloWorld.dll", false, nil)
+	if err != nil || nArgs["cwd"] != customCwd {
+		t.Fatalf("NetCoreDbg Cwd: got=%#v err=%v", nArgs, err)
+	}
+
+	p := &PipeBackend{Cwd: customCwd}
+	pArgs, err := p.LaunchArgs("binary", "/app", false, nil)
+	if err != nil || pArgs["cwd"] != customCwd {
+		t.Fatalf("PipeBackend Cwd: got=%#v err=%v", pArgs, err)
+	}
+
+	got, err := ResolveDelvePath("/custom/dlv")
+	if err != nil || got != "/custom/dlv" {
+		t.Fatalf("ResolveDelvePath explicit: got=%q err=%v", got, err)
+	}
+	t.Setenv("DELVE_PATH", "/env/dlv")
+	got, err = ResolveDelvePath("")
+	if err != nil || got != "/env/dlv" {
+		t.Fatalf("ResolveDelvePath env: got=%q err=%v", got, err)
+	}
+}

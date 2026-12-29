@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -76,16 +77,40 @@ func TestGDBSingleSessionEndToEnd(t *testing.T) {
 	if len(ctxRes.Frames) < 3 {
 		t.Fatalf("expected nested frames, got %d: %+v", len(ctxRes.Frames), ctxRes.Frames)
 	}
+	if len(ctxRes.Frames[0].Snippet) == 0 {
+		t.Fatalf("expected source snippet on top frame, got %+v", ctxRes.Frames[0])
+	}
+	var localRef core.VirtualID
 	foundLocal := false
 	for _, sc := range ctxRes.Scopes {
 		for _, v := range sc.Variables {
 			if v.Name == "local" {
 				foundLocal = true
+				localRef = v.VariablesReference
 			}
 		}
 	}
 	if !foundLocal {
 		t.Fatalf("expected local variable in scopes: %s", ctxRes.FormatText())
+	}
+	if localRef == 0 {
+		t.Fatalf("expected expandable variablesReference for struct local: %s", ctxRes.FormatText())
+	}
+	varsRes, err := svc.Variables(ctx, VariablesParams{
+		SessionID:          FlexInt(res.SessionID),
+		VariablesReference: FlexInt(localRef),
+	})
+	if err != nil {
+		t.Fatalf("Variables(local): %v", err)
+	}
+	foundX := false
+	for _, v := range varsRes.Variables {
+		if v.Name == "x" && strings.Contains(v.Value, "13") {
+			foundX = true
+		}
+	}
+	if !foundX {
+		t.Fatalf("expected local.x=13 from Variables(), got %+v", varsRes.Variables)
 	}
 
 	// Evaluate in top frame (GDB raw frameId=0 behind non-zero VirtualID).
@@ -249,5 +274,54 @@ int main(void) {
 	}
 	if _, err := svc.Stop(ctx, StopParams{SessionID: FlexInt(res.SessionID), Detach: true}); err != nil {
 		t.Fatalf("Detach: %v", err)
+	}
+}
+
+func TestGDBRestartBumpsEpochAndRejectsStaleHandles(t *testing.T) {
+	requireGDBAndGCC(t)
+	srcAbs, binPath := compileC(t, "testdata/c/frames/main.c")
+
+	r := router.New()
+	svc := New(r, nil)
+	defer r.CloseAll(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	first, err := svc.Launch(ctx, LaunchParams{
+		Debugger:    "gdb",
+		Mode:        "binary",
+		Path:        binPath,
+		Breakpoints: []BreakpointSpec{{File: srcAbs, Line: 30}},
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	oldFrame := FlexInt(first.TopFrame.ID)
+
+	restarted, err := svc.Restart(ctx, RestartParams{
+		SessionID: FlexInt(first.SessionID),
+	})
+	if err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+	if restarted.Epoch <= first.Epoch {
+		t.Fatalf("expected epoch bump: %d -> %d", first.Epoch, restarted.Epoch)
+	}
+	if _, err := svc.Evaluate(ctx, EvaluateParams{
+		SessionID:  FlexInt(first.SessionID),
+		Expression: "local.x",
+		FrameID:    &oldFrame,
+	}); !errors.Is(err, core.ErrStaleEpoch) {
+		t.Fatalf("expected ErrStaleEpoch for pre-restart handle, got %v", err)
+	}
+	newFrame := FlexInt(restarted.TopFrame.ID)
+	evalRes, err := svc.Evaluate(ctx, EvaluateParams{
+		SessionID:  FlexInt(first.SessionID),
+		Expression: "local.x",
+		FrameID:    &newFrame,
+	})
+	if err != nil || !strings.Contains(evalRes.Result, "13") {
+		t.Fatalf("Evaluate after restart failed: res=%+v err=%v", evalRes, err)
 	}
 }

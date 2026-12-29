@@ -26,7 +26,6 @@ disable = [
   "MD058", # blanks-around-tables
 ]
 cache = false
-exclude = ["supplement.md", "handoff.md"]
 flavor = "standard"
 extend-enable = [
   "MD060", # table-column-style

@@ -129,9 +129,10 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 	}
 	for _, want := range []string{
 		"debug_launch", "debug_attach", "debug_core", "debug_sessions",
-		"debug_context", "debug_step", "debug_continue", "debug_pause",
+		"debug_context", "debug_variables", "debug_step", "debug_continue", "debug_pause",
 		"debug_evaluate", "debug_breakpoint", "debug_set_variable", "debug_info",
-		"debug_exception_breakpoints", "debug_exception_info", "debug_disassemble", "debug_stop",
+		"debug_exception_breakpoints", "debug_exception_info", "debug_disassemble",
+		"debug_restart", "debug_stop",
 	} {
 		if !found[want] {
 			t.Errorf("missing expected tool %q", want)
@@ -255,7 +256,11 @@ func TestServerRunForwardsRouterEventsAsNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	frame, err := dapwire.BuildEvent(1, "stopped", map[string]any{"reason": "breakpoint"})
+	frame, err := dapwire.BuildEvent(1, "stopped", map[string]any{
+		"reason":           "breakpoint",
+		"threadId":         99,
+		"hitBreakpointIds": []int{7},
+	})
 	if err != nil {
 		t.Fatalf("BuildEvent: %v", err)
 	}
@@ -268,6 +273,22 @@ func TestServerRunForwardsRouterEventsAsNotifications(t *testing.T) {
 		if !strings.Contains(params, `"stopped"`) {
 			t.Fatalf("unexpected DAP event notification payload: %s", params)
 		}
+		var ev struct {
+			ThreadID int64 `json:"threadId"`
+			Body     struct {
+				ThreadId         int32   `json:"threadId"`
+				HitBreakpointIds []int32 `json:"hitBreakpointIds"`
+			} `json:"body"`
+		}
+		if err := json.Unmarshal([]byte(params), &ev); err != nil {
+			t.Fatalf("unmarshal notification params: %v", err)
+		}
+		if ev.Body.ThreadId == 0 || ev.Body.ThreadId == 99 || int64(ev.Body.ThreadId) != ev.ThreadID {
+			t.Fatalf("raw threadId leaked in notification: %+v raw=%s", ev, params)
+		}
+		if len(ev.Body.HitBreakpointIds) != 1 || ev.Body.HitBreakpointIds[0] == 0 || ev.Body.HitBreakpointIds[0] == 7 {
+			t.Fatalf("raw hitBreakpointIds leaked in notification: %+v raw=%s", ev, params)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for notifications/dap/event from Server.Run")
 	}
@@ -275,4 +296,142 @@ func TestServerRunForwardsRouterEventsAsNotifications(t *testing.T) {
 	_ = rawClientConn.Close()
 	r.CloseAll(context.Background())
 	<-runDone
+}
+
+func startMinimalFakeDAPAdapter(t *testing.T) adapter.Backend {
+	t.Helper()
+	c1, c2 := net.Pipe()
+	sc := dapwire.NewConn(c2)
+	go func() {
+		defer sc.Close()
+		seq := int32(0)
+		next := func() int32 {
+			seq++
+			return seq
+		}
+		for {
+			env, _, err := sc.ReadEnvelope()
+			if err != nil {
+				return
+			}
+			switch env.Command {
+			case "initialize":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"supportsConfigurationDoneRequest": true,
+				})
+				_ = sc.WriteRaw(resp)
+				ev, _ := dapwire.BuildEvent(next(), "initialized", nil)
+				_ = sc.WriteRaw(ev)
+			case "launch":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+			case "configurationDone":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+				ev, _ := dapwire.BuildEvent(next(), "stopped", map[string]any{"reason": "entry", "threadId": 1})
+				_ = sc.WriteRaw(ev)
+			case "stackTrace":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", map[string]any{
+					"stackFrames": []map[string]any{{"id": 0, "name": "main", "line": 1, "column": 1}},
+				})
+				_ = sc.WriteRaw(resp)
+			case "disconnect":
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+				return
+			default:
+				resp, _ := dapwire.BuildResponse(next(), env.Seq, env.Command, true, "", nil)
+				_ = sc.WriteRaw(resp)
+			}
+		}
+	}()
+	return &adapter.PipeBackend{RWC: c1, ID: "fake"}
+}
+
+func TestMCPMultiClientSessionIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := router.New()
+	defer r.CloseAll(context.Background())
+	svc := workflow.New(r, func(workflow.BackendConfig) (adapter.Backend, error) {
+		return startMinimalFakeDAPAdapter(t), nil
+	})
+	srv := New(svc)
+
+	stA, ctA := mcp.NewInMemoryTransports()
+	stB, ctB := mcp.NewInMemoryTransports()
+
+	ssA, err := srv.MCPServer().Connect(ctx, stA, nil)
+	if err != nil {
+		t.Fatalf("connect server A: %v", err)
+	}
+	defer ssA.Close()
+	ssB, err := srv.MCPServer().Connect(ctx, stB, nil)
+	if err != nil {
+		t.Fatalf("connect server B: %v", err)
+	}
+	defer ssB.Close()
+
+	clientA := mcp.NewClient(&mcp.Implementation{Name: "client-a", Version: "0.1.0"}, nil)
+	csA, err := clientA.Connect(ctx, ctA, nil)
+	if err != nil {
+		t.Fatalf("connect client A: %v", err)
+	}
+	defer csA.Close()
+
+	clientB := mcp.NewClient(&mcp.Implementation{Name: "client-b", Version: "0.1.0"}, nil)
+	csB, err := clientB.Connect(ctx, ctB, nil)
+	if err != nil {
+		t.Fatalf("connect client B: %v", err)
+	}
+	defer csB.Close()
+
+	// Client A launches session 1.
+	launchRes, err := csA.CallTool(ctx, &mcp.CallToolParams{
+		Name: "debug_launch",
+		Arguments: map[string]any{
+			"debugger":    "gdb",
+			"mode":        "binary",
+			"path":        "/tmp/fake",
+			"stopOnEntry": true,
+		},
+	})
+	if err != nil || launchRes.IsError {
+		t.Fatalf("clientA debug_launch failed: res=%+v err=%v", launchRes, err)
+	}
+
+	// Client B must not see client A's session.
+	sessB, err := csB.CallTool(ctx, &mcp.CallToolParams{Name: "debug_sessions", Arguments: map[string]any{}})
+	if err != nil || sessB.IsError {
+		t.Fatalf("clientB debug_sessions failed: res=%+v err=%v", sessB, err)
+	}
+	tc, ok := sessB.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(tc.Text, "No active sessions") {
+		t.Fatalf("expected clientB to see no sessions, got %#v", sessB.Content[0])
+	}
+
+	// Client B must be rejected on debug_context and debug_stop for session 1.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"debug_context", map[string]any{"sessionId": 1}},
+		{"debug_stop", map[string]any{"sessionId": 1}},
+	} {
+		res, err := csB.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+		if err != nil || !res.IsError {
+			t.Fatalf("expected clientB %s on A's session to return IsError, got res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	// Client A can still inspect and stop its own session.
+	ctxA, err := csA.CallTool(ctx, &mcp.CallToolParams{Name: "debug_context", Arguments: map[string]any{"sessionId": 1}})
+	if err != nil || ctxA.IsError {
+		t.Fatalf("expected clientA debug_context to succeed, got res=%+v err=%v", ctxA, err)
+	}
+	stopA, err := csA.CallTool(ctx, &mcp.CallToolParams{Name: "debug_stop", Arguments: map[string]any{"sessionId": 1}})
+	if err != nil || stopA.IsError {
+		t.Fatalf("expected clientA debug_stop to succeed, got res=%+v err=%v", stopA, err)
+	}
 }

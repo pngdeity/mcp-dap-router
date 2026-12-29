@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"testing"
@@ -128,5 +129,181 @@ func TestCrossServerIsolationAndStaleEpochs(t *testing.T) {
 	}
 	if respB.Envelope.Command != "threads" {
 		t.Fatalf("unexpected B response: %+v", respB.Envelope)
+	}
+}
+
+func TestRouterEventBodySanitizesRawBackendIDs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := New()
+	defer r.CloseAll(context.Background())
+
+	subID, ch := r.Subscribe()
+	defer r.Unsubscribe(subID)
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	sc := dapwire.NewConn(c2)
+
+	sid, _, err := r.Spawn(ctx, &adapter.PipeBackend{RWC: c1, ID: "sanitize"}, nil)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	events := []struct {
+		name string
+		body map[string]any
+	}{
+		{"stopped", map[string]any{"reason": "breakpoint", "threadId": 99, "hitBreakpointIds": []int{7}}},
+		{"output", map[string]any{"category": "console", "output": "hi", "variablesReference": 55, "locationReference": 66}},
+		{"breakpoint", map[string]any{"reason": "changed", "breakpoint": map[string]any{"id": 12, "verified": true, "source": map[string]any{"path": "/a.c", "sourceReference": 88}}}},
+		{"invalidated", map[string]any{"areas": []string{"stacks"}, "threadId": 99, "stackFrameId": 0}},
+	}
+	for i, ev := range events {
+		frame, err := dapwire.BuildEvent(int32(i+1), ev.name, ev.body)
+		if err != nil {
+			t.Fatalf("BuildEvent(%s): %v", ev.name, err)
+		}
+		if err := sc.WriteRaw(frame); err != nil {
+			t.Fatalf("WriteRaw(%s): %v", ev.name, err)
+		}
+	}
+
+	// Pre-compute expected virtual IDs by inspecting the router table via Virtualize (idempotent).
+	recv := make(map[string]RouterEvent)
+	for len(recv) < len(events) {
+		select {
+		case ev := <-ch:
+			recv[ev.Event] = ev
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for events, got %d/%d", len(recv), len(events))
+		}
+	}
+
+	wantThread, _ := r.Virtualize(sid, core.KindThread, 99)
+	wantBP7, _ := r.Virtualize(sid, core.KindBreakpoint, 7)
+	wantVar55, _ := r.Virtualize(sid, core.KindVariable, 55)
+	wantBP12, _ := r.Virtualize(sid, core.KindBreakpoint, 12)
+	wantFrame0, _ := r.Virtualize(sid, core.KindFrame, 0)
+
+	var stopped struct {
+		ThreadId         int32   `json:"threadId"`
+		HitBreakpointIds []int32 `json:"hitBreakpointIds"`
+	}
+	if err := json.Unmarshal(recv["stopped"].Body, &stopped); err != nil {
+		t.Fatalf("unmarshal stopped: %v", err)
+	}
+	if stopped.ThreadId != int32(wantThread) || stopped.ThreadId == 99 {
+		t.Fatalf("stopped.threadId=%d want virtual %d", stopped.ThreadId, wantThread)
+	}
+	if len(stopped.HitBreakpointIds) != 1 || stopped.HitBreakpointIds[0] != int32(wantBP7) || stopped.HitBreakpointIds[0] == 7 {
+		t.Fatalf("stopped.hitBreakpointIds=%v want [%d]", stopped.HitBreakpointIds, wantBP7)
+	}
+
+	var output struct {
+		VariablesReference int32          `json:"variablesReference"`
+		LocationReference  *int32         `json:"locationReference"`
+		Source             map[string]any `json:"source"`
+	}
+	if err := json.Unmarshal(recv["output"].Body, &output); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	if output.VariablesReference != int32(wantVar55) || output.VariablesReference == 55 {
+		t.Fatalf("output.variablesReference=%d want virtual %d", output.VariablesReference, wantVar55)
+	}
+	if output.LocationReference != nil {
+		t.Fatalf("expected output.locationReference cleared, got %v", *output.LocationReference)
+	}
+
+	var bp struct {
+		Breakpoint struct {
+			ID     int32 `json:"id"`
+			Source struct {
+				SourceReference *int32 `json:"sourceReference"`
+			} `json:"source"`
+		} `json:"breakpoint"`
+	}
+	if err := json.Unmarshal(recv["breakpoint"].Body, &bp); err != nil {
+		t.Fatalf("unmarshal breakpoint: %v", err)
+	}
+	if bp.Breakpoint.ID != int32(wantBP12) || bp.Breakpoint.ID == 12 {
+		t.Fatalf("breakpoint.id=%d want virtual %d", bp.Breakpoint.ID, wantBP12)
+	}
+	if bp.Breakpoint.Source.SourceReference != nil {
+		t.Fatalf("expected breakpoint.source.sourceReference cleared, got %v", *bp.Breakpoint.Source.SourceReference)
+	}
+
+	var inv struct {
+		ThreadId     int32 `json:"threadId"`
+		StackFrameId int32 `json:"stackFrameId"`
+	}
+	if err := json.Unmarshal(recv["invalidated"].Body, &inv); err != nil {
+		t.Fatalf("unmarshal invalidated: %v", err)
+	}
+	if inv.ThreadId != int32(wantThread) || inv.ThreadId == 99 {
+		t.Fatalf("invalidated.threadId=%d want virtual %d", inv.ThreadId, wantThread)
+	}
+	if inv.StackFrameId != int32(wantFrame0) || inv.StackFrameId == 0 {
+		t.Fatalf("invalidated.stackFrameId=%d want virtual %d", inv.StackFrameId, wantFrame0)
+	}
+}
+
+func TestRouterRespawnBumpsEpochAndIsolatesSibling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := New()
+	defer r.CloseAll(context.Background())
+
+	aConn1, _ := startEchoFakeAdapter(t, "A1")
+	bConn, _ := startEchoFakeAdapter(t, "B")
+
+	sidA, epochA1, err := r.Spawn(ctx, &adapter.PipeBackend{RWC: aConn1, ID: "A"}, nil)
+	if err != nil {
+		t.Fatalf("Spawn A: %v", err)
+	}
+	sidB, epochB, err := r.Spawn(ctx, &adapter.PipeBackend{RWC: bConn, ID: "B"}, nil)
+	if err != nil {
+		t.Fatalf("Spawn B: %v", err)
+	}
+
+	oldFrameA, err := r.Virtualize(sidA, core.KindFrame, 0)
+	if err != nil {
+		t.Fatalf("Virtualize A: %v", err)
+	}
+	frameB, err := r.Virtualize(sidB, core.KindFrame, 0)
+	if err != nil {
+		t.Fatalf("Virtualize B: %v", err)
+	}
+
+	aConn2, _ := startEchoFakeAdapter(t, "A2")
+	epochA2, err := r.Respawn(ctx, sidA, &adapter.PipeBackend{RWC: aConn2, ID: "A"}, nil)
+	if err != nil {
+		t.Fatalf("Respawn A: %v", err)
+	}
+	if epochA2 <= epochA1 {
+		t.Fatalf("expected epoch to increase: %d -> %d", epochA1, epochA2)
+	}
+	if _, err := r.Resolve(oldFrameA, core.KindFrame); !errors.Is(err, core.ErrStaleEpoch) {
+		t.Fatalf("expected ErrStaleEpoch for old A handle, got %v", err)
+	}
+	newFrameA, err := r.Virtualize(sidA, core.KindFrame, 0)
+	if err != nil || newFrameA == oldFrameA {
+		t.Fatalf("expected fresh VirtualID after Respawn, old=%d new=%d err=%v", oldFrameA, newFrameA, err)
+	}
+	if b, err := r.Resolve(newFrameA, core.KindFrame); err != nil || b.Epoch != epochA2 {
+		t.Fatalf("expected new handle bound to epoch %d, got %+v err=%v", epochA2, b, err)
+	}
+
+	infoB, err := r.Info(sidB)
+	if err != nil || infoB.Epoch != epochB {
+		t.Fatalf("expected B epoch unchanged (%d), got %+v err=%v", epochB, infoB, err)
+	}
+	if b, err := r.Resolve(frameB, core.KindFrame); err != nil || b.Server != sidB {
+		t.Fatalf("expected B handle valid after A respawn, got %+v err=%v", b, err)
+	}
+	if _, err := r.Call(ctx, sidA, "threads", nil); err != nil {
+		t.Fatalf("expected respawned A to serve requests: %v", err)
 	}
 }
