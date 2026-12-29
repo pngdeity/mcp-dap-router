@@ -28,19 +28,6 @@
 
 ## P2
 
-- [ ] Wire Apalache symbolic check for `spec/lifecycle` into `tools/verify`
-  - **ID**: apalache-lifecycle-check
-  - **Tags**: verification, tla
-  - **Details**: Apalache is vendored at `bin/apalache/` but not yet wired into
-    `tools/verify`. Wiring it would allow checking `DapLifecycle.tla` at larger
-    `MaxRequests` bounds symbolically beyond TLC's explicit-state bound
-    (`MaxServers=2, MaxHandles=2, MaxRequests=1`).
-  - **Acceptance**: `tools/verify` runs Apalache on the annotated lifecycle spec
-    at larger bounds and passes without weakening existing TLC checks.
-  - **Verification**: `go run ./tools/verify`
-  - **Files**: `spec/lifecycle/`, `tools/verify/main.go`
-  - **Touches**: `spec/lifecycle/`, `tools/verify/`
-
 ## P3
 
 - [ ] Re-check Tier 2 control set after any mechanism change to `ids.go`

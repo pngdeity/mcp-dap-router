@@ -23,7 +23,7 @@ LANG_SPECIFIC_FILES = {
     "javascript": [],
     "go": [".golangci.yml", ".go-version", "go.mod"],
     "rust": ["rustfmt.toml", "rust-toolchain.toml", "Cargo.toml"],
-    "dotnet": ["global.json", "Directory.Build.props", "NuGet.config", "Directory.Packages.props", "McpDapServerFormallyVerified.csproj"],
+    "dotnet": ["global.json", "Directory.Build.props", "NuGet.config", "Directory.Packages.props", "McpDapRouter.csproj"],
     "tofu": [
         ".tflint.hcl",
         ".terraform-docs.yml",

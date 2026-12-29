@@ -166,3 +166,21 @@ func TestLaunchAndAttachArgumentsAcceptArbitraryKeys(t *testing.T) {
 		t.Fatalf("expected stopAtBeginningOfMainSubprogram=true, got %+v", got.Arguments)
 	}
 }
+
+func TestInvalidatedEventBodyOpenEnumRoundTrip(t *testing.T) {
+	raw := `{"areas":["stacks","variables"],"threadId":1}`
+	var body dap.InvalidatedEventBody
+	if err := json.Unmarshal([]byte(raw), &body); err != nil {
+		t.Fatalf("unmarshal InvalidatedEventBody: %v", err)
+	}
+	if len(body.Areas) != 2 || body.Areas[0] != dap.InvalidatedAreasStacks || body.Areas[1] != dap.InvalidatedAreasVariables {
+		t.Fatalf("unexpected Areas: %+v", body.Areas)
+	}
+	out, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal InvalidatedEventBody: %v", err)
+	}
+	if !strings.Contains(string(out), `"stacks"`) || !strings.Contains(string(out), `"variables"`) {
+		t.Fatalf("expected enum values preserved in JSON, got %s", out)
+	}
+}

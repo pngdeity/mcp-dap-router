@@ -318,3 +318,101 @@ func TestVirtualizeRejectsDeadServer(t *testing.T) {
 		t.Fatalf("Virtualize on unregistered server = %v, want ErrUnknownServer", err)
 	}
 }
+
+// TestBumpEpochMonotonicWithZeroBindings verifies the regression fix for the
+// epoch-reuse bug: BumpEpoch must strictly advance even when a server has zero
+// live bindings or is bumped repeatedly.
+func TestBumpEpochMonotonicWithZeroBindings(t *testing.T) {
+	tb := NewTable()
+	s, e1, err := tb.AllocServer()
+	if err != nil {
+		t.Fatalf("AllocServer: %v", err)
+	}
+	if e1 != 1 {
+		t.Fatalf("initial epoch = %d, want 1", e1)
+	}
+	e2, err := tb.BumpEpoch(s)
+	if err != nil {
+		t.Fatalf("first BumpEpoch (0 bindings): %v", err)
+	}
+	if e2 != 2 {
+		t.Fatalf("first BumpEpoch returned %d, want 2", e2)
+	}
+	e3, err := tb.BumpEpoch(s)
+	if err != nil {
+		t.Fatalf("second BumpEpoch (0 bindings): %v", err)
+	}
+	if e3 != 3 {
+		t.Fatalf("second BumpEpoch returned %d, want 3", e3)
+	}
+	cur, err := tb.CurrentEpoch(s)
+	if err != nil || cur != 3 {
+		t.Fatalf("CurrentEpoch = %d err=%v, want 3", cur, err)
+	}
+}
+
+// TestVirtualizeRejectsStaleEpoch verifies Virtualize refuses both superseded
+// and future epochs instead of minting unresolvable or aliased bindings.
+func TestVirtualizeRejectsStaleEpoch(t *testing.T) {
+	tb := NewTable()
+	s, _, err := tb.AllocServer()
+	if err != nil {
+		t.Fatalf("AllocServer: %v", err)
+	}
+	e2, err := tb.BumpEpoch(s)
+	if err != nil {
+		t.Fatalf("BumpEpoch: %v", err)
+	}
+	if _, err := tb.Virtualize(s, 1, KindThread, 1); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("Virtualize(old epoch 1) = %v, want ErrStaleEpoch", err)
+	}
+	if _, err := tb.Virtualize(s, e2+1, KindThread, 1); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("Virtualize(future epoch) = %v, want ErrStaleEpoch", err)
+	}
+}
+
+// TestTombstoneKindsSelectiveAndFreshReallocation checks that TombstoneKinds
+// invalidates only the named kinds on the target server while preserving other
+// kinds and servers, and never reissues a tombstoned handle.
+func TestTombstoneKindsSelectiveAndFreshReallocation(t *testing.T) {
+	tb := NewTable()
+	sA, eA, err := tb.AllocServer()
+	if err != nil {
+		t.Fatalf("AllocServer A: %v", err)
+	}
+	sB, eB, err := tb.AllocServer()
+	if err != nil {
+		t.Fatalf("AllocServer B: %v", err)
+	}
+	thA, _ := tb.Virtualize(sA, eA, KindThread, 1)
+	bpA, _ := tb.Virtualize(sA, eA, KindBreakpoint, 1)
+	frA, _ := tb.Virtualize(sA, eA, KindFrame, 0)
+	varA, _ := tb.Virtualize(sA, eA, KindVariable, 7)
+	frB, _ := tb.Virtualize(sB, eB, KindFrame, 0)
+
+	if err := tb.TombstoneKinds(sA, KindFrame, KindVariable); err != nil {
+		t.Fatalf("TombstoneKinds: %v", err)
+	}
+	if _, err := tb.Resolve(frA); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("Resolve(tombstoned frame) = %v, want ErrStaleEpoch", err)
+	}
+	if _, err := tb.Resolve(varA); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("Resolve(tombstoned variable) = %v, want ErrStaleEpoch", err)
+	}
+	if _, err := tb.Resolve(thA); err != nil {
+		t.Fatalf("thread handle unexpectedly invalidated: %v", err)
+	}
+	if _, err := tb.Resolve(bpA); err != nil {
+		t.Fatalf("breakpoint handle unexpectedly invalidated: %v", err)
+	}
+	if _, err := tb.Resolve(frB); err != nil {
+		t.Fatalf("other server frame handle unexpectedly invalidated: %v", err)
+	}
+	freshFrA, err := tb.Virtualize(sA, eA, KindFrame, 0)
+	if err != nil {
+		t.Fatalf("re-virtualize frame 0: %v", err)
+	}
+	if freshFrA == frA {
+		t.Fatalf("re-virtualizing DAP frame 0 reused tombstoned handle %d", frA)
+	}
+}

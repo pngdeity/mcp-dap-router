@@ -21,8 +21,8 @@
 - Detached daemon auto-spawn (`daemon.EnsureRunning`) in `dapctl` `launch`,
   `attach`, and `core` (opt out with `--no-autospawn`), plus
   `skills/dapctl/SKILL.md`.
-- GitHub Actions formal verification workflow (`.github/workflows/verify.yml`)
-  running `go run ./tools/verify` (Tier 0–2 TLC + Z3) on every push and PR.
+- GitHub Actions verification workflow (`.github/workflows/verify.yml`)
+  running `go run ./tools/verify` (Tier 0–2 TLC, Apalache, and Z3) on every push and PR.
 
 ### Fixed
 
@@ -33,4 +33,4 @@
   `*Response` bodies, and pointer optional scalars (preserving `frameId: 0`).
 - Enabled Tier 1 `lifecycle-clean` with `OutboxDrains` liveness in `tools/verify`.
 
-[Unreleased]: https://github.com/pngdeity/mcp-dap-server-formally-verified/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/pngdeity/mcp-dap-router/compare/v0.1.0...HEAD

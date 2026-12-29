@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -20,6 +21,9 @@ import (
 
 	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
 )
+
+// ErrAlreadyListening indicates another live daemon owns the Unix socket.
+var ErrAlreadyListening = errors.New("daemon: socket already in use by live daemon")
 
 // DefaultSocketPath returns the default per-user Unix socket path.
 func DefaultSocketPath() string {
@@ -58,6 +62,7 @@ type Server struct {
 
 	mu       sync.Mutex
 	listener net.Listener
+	lockFile *os.File
 	done     chan struct{}
 	once     sync.Once
 }
@@ -77,24 +82,76 @@ func New(svc *workflow.Service, socketPath string) *Server {
 // SocketPath returns the configured Unix socket path.
 func (s *Server) SocketPath() string { return s.socketPath }
 
-// Listen binds the Unix socket with mode 0600 (removing any stale socket file).
+func fileFD(f *os.File) (int, error) {
+	fd := f.Fd()
+	if fd > math.MaxInt {
+		return 0, fmt.Errorf("file descriptor %d exceeds int range", fd)
+	}
+	return int(fd), nil
+}
+
+func acquireFlock(path string, nonBlock bool) (*os.File, error) {
+	// #nosec G304 -- lockfile path is derived from the configured private socket path.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := fileFD(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	flags := syscall.LOCK_EX
+	if nonBlock {
+		flags |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(fd, flags); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Listen binds the Unix socket with mode 0600 using an advisory lockfile and
+// live-socket probe so concurrent daemon startups can never unlink a live socket.
 func (s *Server) Listen() error {
 	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o700); err != nil {
 		return err
 	}
+	lockPath := s.socketPath + ".lock"
+	lf, err := acquireFlock(lockPath, true)
+	if err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("%w: %s", ErrAlreadyListening, s.socketPath)
+		}
+		return err
+	}
+	// Probe any existing socket file before removing it in case a non-lockfile
+	// daemon is already serving this path.
+	var d net.Dialer
+	pctx, pcancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	conn, dialErr := d.DialContext(pctx, "unix", s.socketPath)
+	pcancel()
+	if dialErr == nil {
+		_ = conn.Close()
+		_ = lf.Close()
+		return fmt.Errorf("%w: %s", ErrAlreadyListening, s.socketPath)
+	}
 	_ = os.Remove(s.socketPath)
-	// Listen binds the Unix socket with mode 0600 (removing any stale socket file).
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "unix", s.socketPath)
 	if err != nil {
+		_ = lf.Close()
 		return err
 	}
 	if err := os.Chmod(s.socketPath, 0o600); err != nil {
 		_ = ln.Close()
+		_ = lf.Close()
 		return err
 	}
 	s.mu.Lock()
 	s.listener = ln
+	s.lockFile = lf
 	s.mu.Unlock()
 	return nil
 }
@@ -147,18 +204,28 @@ func (s *Server) Serve(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown closes the listener, removes the socket file, and stops active sessions.
+// Shutdown closes the listener, removes the socket file, releases the lockfile,
+// and stops active sessions.
 func (s *Server) Shutdown() error {
 	var err error
 	s.once.Do(func() {
 		close(s.done)
 		s.mu.Lock()
 		ln := s.listener
+		lf := s.lockFile
+		s.lockFile = nil
 		s.mu.Unlock()
 		if ln != nil {
 			err = ln.Close()
 		}
 		_ = os.Remove(s.socketPath)
+		if lf != nil {
+			_ = os.Remove(s.socketPath + ".lock")
+			if fd, fdErr := fileFD(lf); fdErr == nil {
+				_ = syscall.Flock(fd, syscall.LOCK_UN)
+			}
+			_ = lf.Close()
+		}
 		s.svc.Router().CloseAll(context.Background())
 	})
 	return err
@@ -314,21 +381,43 @@ func Call(ctx context.Context, socketPath, method string, params, out any) error
 	return nil
 }
 
-// EnsureRunning pings the daemon at socketPath and, if unreachable, spawns a
-// detached daemon process using spawnCmd and waits until it responds to ping.
+// EnsureRunning pings the daemon at socketPath and, if unreachable, acquires an
+// advisory spawn lock, re-checks ping, spawns at most one detached daemon
+// process using spawnCmd, and waits until it responds to ping.
 func EnsureRunning(ctx context.Context, socketPath string, spawnCmd func(socketPath string) (*exec.Cmd, error)) error {
 	if socketPath == "" {
 		socketPath = DefaultSocketPath()
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	err := Call(pingCtx, socketPath, "ping", nil, nil)
-	cancel()
-	if err == nil {
+	pingOnce := func() error {
+		pingCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		return Call(pingCtx, socketPath, "ping", nil, nil)
+	}
+	if err := pingOnce(); err == nil {
 		return nil
 	}
 	if spawnCmd == nil {
-		return fmt.Errorf("daemon not running at %s: %w", socketPath, err)
+		return fmt.Errorf("daemon not running at %s: %w", socketPath, pingOnce())
 	}
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+		return fmt.Errorf("prepare daemon directory: %w", err)
+	}
+	spawnLock, err := acquireFlock(socketPath+".spawn.lock", false)
+	if err != nil {
+		return fmt.Errorf("lock daemon spawn: %w", err)
+	}
+	defer func() {
+		if fd, fdErr := fileFD(spawnLock); fdErr == nil {
+			_ = syscall.Flock(fd, syscall.LOCK_UN)
+		}
+		_ = spawnLock.Close()
+	}()
+
+	// Re-check under the spawn lock so concurrent callers converge on the winner.
+	if err := pingOnce(); err == nil {
+		return nil
+	}
+
 	cmd, err := spawnCmd(socketPath)
 	if err != nil {
 		return fmt.Errorf("prepare daemon spawn: %w", err)

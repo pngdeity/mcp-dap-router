@@ -119,6 +119,43 @@ func TestProvedBehavioursAreReal(t *testing.T) {
 			t.Errorf("B's handle changed meaning: %+v", got)
 		}
 	})
+
+	t.Run("bump epoch advances strictly at zero live bindings", func(t *testing.T) {
+		tbl := core.NewTable()
+		s, e1 := newServer(t, tbl)
+		e2, err := tbl.BumpEpoch(s)
+		if err != nil || e2 <= e1 {
+			t.Fatalf("first BumpEpoch returned %d (prev %d) err=%v", e2, e1, err)
+		}
+		e3, err := tbl.BumpEpoch(s)
+		if err != nil || e3 <= e2 {
+			t.Fatalf("second BumpEpoch returned %d (prev %d) err=%v", e3, e2, err)
+		}
+		if _, err := tbl.Virtualize(s, e1, core.KindThread, 1); !errorsIs(err, core.ErrStaleEpoch) {
+			t.Errorf("expected ErrStaleEpoch for superseded epoch %d, got %v", e1, err)
+		}
+	})
+
+	t.Run("tombstone kinds preserves unrelated kinds and servers", func(t *testing.T) {
+		tbl := core.NewTable()
+		a, epochA := newServer(t, tbl)
+		b, epochB := newServer(t, tbl)
+		threadA, _ := tbl.Virtualize(a, epochA, core.KindThread, 1)
+		frameA, _ := tbl.Virtualize(a, epochA, core.KindFrame, 0)
+		frameB, _ := tbl.Virtualize(b, epochB, core.KindFrame, 0)
+		if err := tbl.TombstoneKinds(a, core.KindFrame); err != nil {
+			t.Fatalf("TombstoneKinds: %v", err)
+		}
+		if _, err := tbl.Resolve(frameA); !errorsIs(err, core.ErrStaleEpoch) {
+			t.Errorf("expected ErrStaleEpoch on tombstoned frame, got %v", err)
+		}
+		if _, err := tbl.Resolve(threadA); err != nil {
+			t.Errorf("thread handle broke after frame tombstone: %v", err)
+		}
+		if _, err := tbl.Resolve(frameB); err != nil {
+			t.Errorf("server B frame broke after server A tombstone: %v", err)
+		}
+	})
 }
 
 // errorsIs is a tiny local wrapper so the imports stay obvious at the use site.

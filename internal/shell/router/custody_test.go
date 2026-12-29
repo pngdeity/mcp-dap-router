@@ -2,7 +2,9 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,5 +94,75 @@ func TestCustodyDefectAndFix(t *testing.T) {
 		if info.OrphanDrops != 1 {
 			t.Fatalf("expected 1 orphan drop, got %d", info.OrphanDrops)
 		}
+	})
+
+	t.Run("concurrent waiters with interleaved timeouts never misroute", func(t *testing.T) {
+		clientEnd, serverEnd := net.Pipe()
+		sc := dapwire.NewConn(serverEnd)
+		defer sc.Close()
+
+		r := New()
+		sid, _, err := r.Spawn(context.Background(), &adapter.PipeBackend{RWC: clientEnd, ID: "conc"}, nil)
+		if err != nil {
+			t.Fatalf("Spawn: %v", err)
+		}
+		defer r.CloseAll(context.Background())
+
+		// Echo responses out of order, delaying even-numbered requests so callers time out.
+		go func() {
+			var pending []dapwire.Envelope
+			for {
+				env, _, err := sc.ReadEnvelope()
+				if err != nil {
+					return
+				}
+				pending = append(pending, env)
+				if len(pending) == 2 {
+					// Answer in reverse order.
+					for i := len(pending) - 1; i >= 0; i-- {
+						p := pending[i]
+						go func(req dapwire.Envelope) {
+							if req.Seq%2 == 0 {
+								time.Sleep(120 * time.Millisecond)
+							}
+							resp, _ := dapwire.BuildResponse(req.Seq+1000, req.Seq, req.Command, true, "", map[string]any{
+								"result": fmt.Sprintf("seq-%d", req.Seq),
+							})
+							_ = sc.WriteRaw(resp)
+						}(p)
+					}
+					pending = pending[:0]
+				}
+			}
+		}()
+
+		const total = 12
+		var wg sync.WaitGroup
+		for i := 0; i < total; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				timeout := 400 * time.Millisecond
+				if idx%3 == 0 {
+					timeout = 30 * time.Millisecond
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+				resp, err := r.Call(ctx, sid, "evaluate", map[string]any{"expression": idx})
+				if err != nil {
+					return
+				}
+				body, derr := dapwire.DecodeBody[map[string]any](resp.Envelope)
+				if derr != nil {
+					t.Errorf("DecodeBody: %v", derr)
+					return
+				}
+				want := fmt.Sprintf("seq-%d", resp.Envelope.RequestSeq)
+				if body["result"] != want {
+					t.Errorf("misrouted response: got %v, want %v", body["result"], want)
+				}
+			}(i)
+		}
+		wg.Wait()
 	})
 }

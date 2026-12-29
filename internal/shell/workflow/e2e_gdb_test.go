@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -182,5 +183,71 @@ func TestGDBMultiSessionIsolationEndToEnd(t *testing.T) {
 	}
 	if step2.TopFrame == nil || step2.TopFrame.Line != 31 {
 		t.Fatalf("expected s2 at line 31, got %+v", step2)
+	}
+}
+
+func TestGDBAttachEndToEnd(t *testing.T) {
+	requireGDBAndGCC(t)
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "sleeper.c")
+	bin := filepath.Join(tmp, "sleeper")
+	code := `#include <unistd.h>
+int marker = 77;
+int main(void) {
+    while (1) {
+        usleep(10000);
+    }
+    return 0;
+}
+`
+	if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
+		t.Fatalf("write sleeper.c: %v", err)
+	}
+	if out, err := exec.Command("gcc", "-g", "-O0", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("gcc sleeper.c: %v\n%s", err, out)
+	}
+
+	child := exec.Command(bin)
+	if err := child.Start(); err != nil {
+		t.Fatalf("start sleeper: %v", err)
+	}
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	r := router.New()
+	svc := New(r, nil)
+	defer r.CloseAll(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	res, err := svc.Attach(ctx, AttachParams{
+		Debugger:    "gdb",
+		ProcessID:   FlexInt(child.Process.Pid),
+		Path:        bin,
+		StopOnEntry: true,
+	})
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "operation not permitted") || strings.Contains(msg, "ptrace") || strings.Contains(msg, "permission denied") {
+			t.Skipf("host ptrace policy disallows attach: %v", err)
+		}
+		t.Fatalf("Attach: %v", err)
+	}
+	if res.SessionID == 0 || res.ThreadID == 0 {
+		t.Fatalf("expected virtualized IDs on attach, got %+v", res)
+	}
+	ev, err := svc.Evaluate(ctx, EvaluateParams{
+		SessionID:  FlexInt(res.SessionID),
+		Expression: "marker",
+	})
+	if err != nil || !strings.Contains(ev.Result, "77") {
+		t.Fatalf("Attach evaluate marker: res=%+v err=%v", ev, err)
+	}
+	if _, err := svc.Stop(ctx, StopParams{SessionID: FlexInt(res.SessionID), Detach: true}); err != nil {
+		t.Fatalf("Detach: %v", err)
 	}
 }

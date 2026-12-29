@@ -1,5 +1,5 @@
-// Command mcp-dap-router runs the formally guided multi-session DAP router as
-// either an MCP stdio server (default) or a Unix-socket daemon for dapctl.
+// Command mcp-dap-router runs the multi-session DAP router as either an MCP
+// stdio server (default) or a Unix-socket daemon for dapctl.
 package main
 
 import (

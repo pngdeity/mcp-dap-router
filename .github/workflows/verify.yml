@@ -26,5 +26,14 @@ jobs:
           curl -fsSL -o bin/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           grep 'tla2tools.jar' schema/SHA256SUMS | (cd schema && sha256sum -c -)
+      - name: Fetch and verify Apalache v0.62.2
+        run: |
+          mkdir -p bin
+          curl -fsSL -o /tmp/apalache-0.62.2.tgz \
+            https://github.com/apalache-mc/apalache/releases/download/v0.62.2/apalache-0.62.2.tgz
+          echo "765f610537281a0f25b8c30f2554f19523e2859c824e80e62276653ee23c10e2  /tmp/apalache-0.62.2.tgz" | sha256sum -c -
+          tar -xzf /tmp/apalache-0.62.2.tgz -C bin
+          mv bin/apalache-0.62.2 bin/apalache
+          rm -f /tmp/apalache-0.62.2.tgz
       - name: Run Tier 0-2 verification driver
         run: go run ./tools/verify

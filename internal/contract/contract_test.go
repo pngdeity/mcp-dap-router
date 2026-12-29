@@ -69,7 +69,8 @@ func TestContractConstantsMatchCore(t *testing.T) {
 		}
 		required := []string{
 			"injective", "reversible", "counter_monotone", "cross_kind_separated",
-			"sign_safe", "epoch_retired", "dealloc_safe", "server_isolated",
+			"sign_safe", "epoch_monotonic_and_retired", "tombstone_kinds_selective",
+			"dealloc_safe", "server_isolated",
 		}
 		for _, name := range required {
 			if _, ok := d.Obligations[name]; !ok {

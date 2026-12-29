@@ -2,7 +2,7 @@
 (*
  * TLA+ model of RESPONSE CUSTODY at the MCP<->DAP boundary.
  *
- * COMPLEMENTARY TO mcp-dap-server-formally-verified/spec/MCPDAPRouter.tla.
+ * COMPLEMENTARY TO spec/lifecycle/DapLifecycle.tla.
  * That model has an explicit in-flight table keyed by an opaque token and
  * proves DAPRespond can only answer a token that is in DOMAIN inflight.
  * This model starts from the opposite assumption, which is the one the Go

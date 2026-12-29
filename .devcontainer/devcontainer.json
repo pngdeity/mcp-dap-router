@@ -1,5 +1,5 @@
 {
-  "name": "mcp-dap-server-formally-verified",
+  "name": "mcp-dap-router",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
   "features": {
     "ghcr.io/devcontainers/features/git:1": {},

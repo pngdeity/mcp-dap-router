@@ -7,7 +7,7 @@
 
 ## This repository
 
-This repository is `mcp-dap-server-formally-verified`. Formally verified MCP-to-DAP router and dapctl CLI with TLA+ lifecycle/custody models and Z3 ID-mapping proofs
+This repository is `mcp-dap-router`. Multi-session Debug Adapter Protocol (DAP) router with MCP server and `dapctl` CLI.
 
 What lives where:
 

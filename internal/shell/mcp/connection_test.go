@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/pngdeity/mcp-dap-router/internal/shell/adapter"
+	"github.com/pngdeity/mcp-dap-router/internal/shell/dapwire"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
 )
@@ -181,4 +184,95 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 		t.Fatalf("concurrent CallTool: %v", err)
 	}
 	wg.Wait()
+}
+
+func TestServerRunForwardsRouterEventsAsNotifications(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := router.New()
+	svc := workflow.New(r, nil)
+	srv := New(svc)
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- srv.Run(ctx, serverTransport)
+	}()
+
+	gotEvent := make(chan string, 1)
+	rawClientConn, err := clientTransport.Connect(ctx)
+	if err != nil {
+		t.Fatalf("client Connect: %v", err)
+	}
+	defer rawClientConn.Close()
+
+	// Send initialize request manually on raw connection so we can inspect
+	// custom notifications/dap/event frames on the wire directly.
+	initParams, _ := json.Marshal(map[string]any{
+		"protocolVersion": "2026-07-28",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "raw-test", "version": "0.1.0"},
+	})
+	initID, err := jsonrpc.MakeID(float64(1))
+	if err != nil {
+		t.Fatalf("MakeID: %v", err)
+	}
+	if err := rawClientConn.Write(ctx, &jsonrpc.Request{
+		ID:     initID,
+		Method: "initialize",
+		Params: initParams,
+	}); err != nil {
+		t.Fatalf("write initialize: %v", err)
+	}
+
+	// Read messages until initialize response arrives.
+	if _, err := rawClientConn.Read(ctx); err != nil {
+		t.Fatalf("read initialize response: %v", err)
+	}
+	if err := rawClientConn.Write(ctx, &jsonrpc.Request{Method: "notifications/initialized"}); err != nil {
+		t.Fatalf("write notifications/initialized: %v", err)
+	}
+
+	// Start a reader goroutine waiting for notifications/dap/event.
+	go func() {
+		for {
+			msg, err := rawClientConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if req, ok := msg.(*jsonrpc.Request); ok && req.Method == DAPEventMethod {
+				gotEvent <- string(req.Params)
+				return
+			}
+		}
+	}()
+
+	// Trigger a live router event via a short-lived pipe backend that emits stopped.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	_, _, err = r.Spawn(ctx, &adapter.PipeBackend{RWC: c1, ID: "evtest"}, nil)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	frame, err := dapwire.BuildEvent(1, "stopped", map[string]any{"reason": "breakpoint"})
+	if err != nil {
+		t.Fatalf("BuildEvent: %v", err)
+	}
+	if err := dapwire.NewConn(c2).WriteRaw(frame); err != nil {
+		t.Fatalf("WriteRaw: %v", err)
+	}
+
+	select {
+	case params := <-gotEvent:
+		if !strings.Contains(params, `"stopped"`) {
+			t.Fatalf("unexpected DAP event notification payload: %s", params)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for notifications/dap/event from Server.Run")
+	}
+	cancel()
+	_ = rawClientConn.Close()
+	r.CloseAll(context.Background())
+	<-runDone
 }

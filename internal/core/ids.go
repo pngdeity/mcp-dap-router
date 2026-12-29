@@ -6,7 +6,7 @@
 //
 // The purity is load-bearing, not stylistic. It is what makes the Tier 2
 // obligations in verify/z3/id_mapping.py statable as a closed-form theorem over
-// the runtime domain, and it is enforced mechanically by core_test.go, which
+// the runtime domain, and it is enforced mechanically by purity_test.go, which
 // fails if any file in this package imports encoding/json, context, net, os,
 // sync, time, or io.
 package core
@@ -131,7 +131,10 @@ type key struct {
 // same object. DAPID is int32 and therefore non-negative in practice, but the
 // table is keyed on the signed value so negative sentinels round-trip faithfully.
 type Table struct {
-	servers map[ServerID]struct{}
+	// servers maps each live ServerID to its current monotonic Epoch.
+	// Storing the epoch here ensures BumpEpoch strictly advances even when
+	// the server currently holds zero live bindings.
+	servers map[ServerID]Epoch
 
 	// forward maps a DAP identity to its virtual id.
 	forward map[key]VirtualID
@@ -151,7 +154,7 @@ type Table struct {
 // NewTable returns an empty Table with no servers registered.
 func NewTable() *Table {
 	return &Table{
-		servers: make(map[ServerID]struct{}),
+		servers: make(map[ServerID]Epoch),
 		forward: make(map[key]VirtualID),
 		reverse: make(map[VirtualID]Binding),
 		// Virtual id 0 is never issued. It is reserved so that a zero value of
@@ -188,8 +191,17 @@ func (t *Table) AllocServer() (ServerID, Epoch, error) {
 	if !ok {
 		return 0, 0, ErrServerLimit
 	}
-	t.servers[id] = struct{}{}
+	t.servers[id] = 1
 	return id, 1, nil
+}
+
+// CurrentEpoch returns the active incarnation epoch for live server s.
+func (t *Table) CurrentEpoch(s ServerID) (Epoch, error) {
+	ep, ok := t.servers[s]
+	if !ok {
+		return 0, fmt.Errorf("%w: %d", ErrUnknownServer, s)
+	}
+	return ep, nil
 }
 
 // freeServerID picks the lowest unused ServerID. Lowest-first allocation keeps
@@ -242,10 +254,14 @@ func (t *Table) IsLive(s ServerID) bool {
 // This is the function Tier 2 proves injective. Two distinct DAP identities
 // with the same kind must never yield the same virtual id; conversely, distinct
 // kinds may not collide either. The proof is in verify/z3/id_mapping.py and its
-// result is asserted in TestContract at init via core.json.
+// contract is asserted by internal/contract.
 func (t *Table) Virtualize(server ServerID, epoch Epoch, kind IDKind, dap DAPID) (VirtualID, error) {
-	if !t.IsLive(server) {
+	cur, ok := t.servers[server]
+	if !ok {
 		return 0, fmt.Errorf("%w: %d", ErrUnknownServer, server)
+	}
+	if epoch != cur {
+		return 0, fmt.Errorf("%w: server %d current epoch %d, got %d", ErrStaleEpoch, server, cur, epoch)
 	}
 	k := key{Server: server, Epoch: epoch, Kind: kind, DAP: dap}
 	if v, ok := t.forward[k]; ok {
@@ -294,15 +310,12 @@ func (t *Table) Dealloc(v VirtualID) {
 // belonged to the old one. This models the adapter restarting: the client's
 // existing handles must not silently re-point at new objects.
 func (t *Table) BumpEpoch(s ServerID) (Epoch, error) {
-	if !t.IsLive(s) {
+	cur, ok := t.servers[s]
+	if !ok {
 		return 0, fmt.Errorf("%w: %d", ErrUnknownServer, s)
 	}
-	var max Epoch
-	for v := range t.reverse {
-		if b := t.reverse[v]; b.Server == s && b.Epoch > max {
-			max = b.Epoch
-		}
-	}
+	nextEpoch := cur + 1
+	t.servers[s] = nextEpoch
 	// Invalidate the old epoch's bindings.
 	//
 	// The bindings are moved to graveyard rather than deleted outright. If they
@@ -320,7 +333,40 @@ func (t *Table) BumpEpoch(s ServerID) (Epoch, error) {
 		delete(t.forward, key{Server: b.Server, Epoch: b.Epoch, Kind: b.Kind, DAP: b.DAP})
 		t.graveyard[v] = b
 	}
-	return max + 1, nil
+	return nextEpoch, nil
+}
+
+// TombstoneKinds moves all live bindings for server s whose kind matches any
+// entry in kinds into graveyard without advancing s's epoch or touching other
+// kinds or other servers.
+//
+// In DAP, resuming execution (continue/step) invalidates frame and variable
+// handles while thread and breakpoint handles remain valid. Tombstoning rather
+// than deleting ensures stale frame/variable handles return ErrStaleEpoch, and
+// keeping next monotonic guarantees subsequent stops allocate fresh VirtualIDs
+// even when the adapter reuses small integers like frameId 0.
+func (t *Table) TombstoneKinds(s ServerID, kinds ...IDKind) error {
+	if !t.IsLive(s) {
+		return fmt.Errorf("%w: %d", ErrUnknownServer, s)
+	}
+	var match [4]bool
+	for _, k := range kinds {
+		if int(k) < len(match) {
+			match[k] = true
+		}
+	}
+	for v, b := range t.reverse {
+		if b.Server != s {
+			continue
+		}
+		if int(b.Kind) >= len(match) || !match[b.Kind] {
+			continue
+		}
+		delete(t.reverse, v)
+		delete(t.forward, key{Server: b.Server, Epoch: b.Epoch, Kind: b.Kind, DAP: b.DAP})
+		t.graveyard[v] = b
+	}
+	return nil
 }
 
 // ServerCount returns the number of live servers. Used by tests and the

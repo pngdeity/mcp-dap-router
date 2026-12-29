@@ -151,6 +151,13 @@ func (s *Server) Run(ctx context.Context, baseTransport mcp.Transport) error {
 	subID, ch := s.svc.Router().Subscribe()
 	defer s.svc.Router().Unsubscribe(subID)
 
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	go func() {
+		<-runCtx.Done()
+		_ = session.Close()
+	}()
+
 	fwdDone := make(chan struct{})
 	go func() {
 		defer close(fwdDone)
@@ -160,14 +167,16 @@ func (s *Server) Run(ctx context.Context, baseTransport mcp.Transport) error {
 				if !ok {
 					return
 				}
-				_ = nt.EmitDAPEvent(ctx, ev)
-			case <-ctx.Done():
+				_ = nt.EmitDAPEvent(runCtx, ev)
+			case <-runCtx.Done():
 				return
 			}
 		}
 	}()
 
 	err = session.Wait()
+	stopRun()
+	<-fwdDone
 	return err
 }
 

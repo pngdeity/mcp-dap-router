@@ -221,7 +221,14 @@ type BreakpointMode struct {
 }
 
 // BreakpointModeApplicability: Describes one or more type of breakpoint a `BreakpointMode` applies to. This is a non-exhaustive enumeration and may expand as future breakpoint types are added.
-type BreakpointModeApplicability struct{}
+type BreakpointModeApplicability string
+
+const (
+	BreakpointModeApplicabilitySource      BreakpointModeApplicability = "source"
+	BreakpointModeApplicabilityException   BreakpointModeApplicability = "exception"
+	BreakpointModeApplicabilityData        BreakpointModeApplicability = "data"
+	BreakpointModeApplicabilityInstruction BreakpointModeApplicability = "instruction"
+)
 
 // CancelArguments: Arguments for `cancel` request.
 type CancelArguments struct {
@@ -1550,7 +1557,14 @@ type InstructionBreakpoint struct {
 }
 
 // InvalidatedAreas: Logical areas that can be invalidated by the `invalidated` event.
-type InvalidatedAreas struct{}
+type InvalidatedAreas string
+
+const (
+	InvalidatedAreasAll       InvalidatedAreas = "all"
+	InvalidatedAreasStacks    InvalidatedAreas = "stacks"
+	InvalidatedAreasThreads   InvalidatedAreas = "threads"
+	InvalidatedAreasVariables InvalidatedAreas = "variables"
+)
 
 // InvalidatedEventBody: Body of the InvalidatedEvent event.
 type InvalidatedEventBody struct {

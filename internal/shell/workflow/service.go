@@ -530,6 +530,8 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 	}
 }
 
+func ptr[T any](v T) *T { return &v }
+
 func toServerID(id FlexInt) (core.ServerID, error) {
 	n := id.Int64()
 	if n <= 0 || n > math.MaxUint16 {
@@ -663,11 +665,12 @@ func (s *Service) startSession(
 		return nil, err
 	}
 
-	initResp, err := s.router.Call(ctx, sid, string(dap.CommandInitializeRequest), map[string]any{
-		"adapterID":       b.AdapterID(),
-		"linesStartAt1":   true,
-		"columnsStartAt1": true,
-		"pathFormat":      "path",
+	initResp, err := s.router.Call(ctx, sid, string(dap.CommandInitializeRequest), dap.InitializeRequestArguments{
+		AdapterID:                b.AdapterID(),
+		LinesStartAt1:            ptr(true),
+		ColumnsStartAt1:          ptr(true),
+		PathFormat:               "path",
+		SupportsInvalidatedEvent: ptr(true),
 	})
 	if err != nil {
 		return nil, err
@@ -683,24 +686,9 @@ func (s *Service) startSession(
 		return nil, err
 	}
 
-	// For adapters where launch is deferred until configurationDone (GDB 16+/18+,
-	// Delve), run launch in a goroutine owning its own pending[seq] waiter so
-	// BoundaryCustodyFixed holds without deadlocking on configurationDone.
-	type launchOutcome struct{ err error }
-	var launchDone chan launchOutcome
-	launchAfterCfg := b.LaunchAfterConfiguration()
-	if !launchAfterCfg {
-		launchDone = make(chan launchOutcome, 1)
-		go func() {
-			_, lerr := s.router.Call(ctx, sid, launchCmd, launchArgs)
-			launchDone <- launchOutcome{err: lerr}
-		}()
-	}
-
-	if _, _, err := s.router.WaitEvent(ctx, sid, initCursor, func(env dapwire.Envelope) bool {
-		return env.Event == string(dap.EventNameInitializedEvent)
-	}); err != nil {
-		return nil, fmt.Errorf("waiting for initialized event: %w", err)
+	launchDone, err := s.beginLaunchAndAwaitInit(ctx, sid, initCursor, launchCmd, launchArgs, b.LaunchAfterConfiguration())
+	if err != nil {
+		return nil, err
 	}
 
 	// Configure initial breakpoints grouped by file.
@@ -709,18 +697,18 @@ func (s *Service) startSession(
 	}
 
 	if caps.SupportsConfigurationDoneRequest == nil || *caps.SupportsConfigurationDoneRequest {
-		if _, err := s.router.Call(ctx, sid, string(dap.CommandConfigurationDoneRequest), map[string]any{}); err != nil {
+		if _, err := s.router.Call(ctx, sid, string(dap.CommandConfigurationDoneRequest), dap.ConfigurationDoneArguments{}); err != nil {
 			return nil, fmt.Errorf("configurationDone: %w", err)
 		}
 	}
 
-	if launchAfterCfg {
+	if b.LaunchAfterConfiguration() {
 		if _, err := s.router.Call(ctx, sid, launchCmd, launchArgs); err != nil {
 			return nil, err
 		}
 	} else {
-		if res := <-launchDone; res.err != nil {
-			return nil, res.err
+		if lerr := <-launchDone; lerr != nil {
+			return nil, lerr
 		}
 	}
 
@@ -748,6 +736,54 @@ func (s *Service) startSession(
 	cleanup = false
 	res.AdapterID = b.AdapterID()
 	return res, nil
+}
+
+func (s *Service) beginLaunchAndAwaitInit(
+	ctx context.Context,
+	sid core.ServerID,
+	initCursor uint64,
+	launchCmd string,
+	launchArgs map[string]any,
+	launchAfterCfg bool,
+) (<-chan error, error) {
+	// For adapters where launch is deferred until configurationDone (GDB 16+/18+,
+	// Delve, netcoredbg, Bash), run launch in a goroutine owning its own
+	// pending[seq] waiter so BoundaryCustodyConcurrent holds without deadlocking
+	// on configurationDone. Cancel initCtx immediately if launch fails so we
+	// never stall waiting for an InitializedEvent that will never arrive.
+	var launchDone chan error
+	initCtx, initCancel := context.WithCancel(ctx)
+	defer initCancel()
+	if !launchAfterCfg {
+		launchDone = make(chan error, 1)
+		sent := make(chan struct{})
+		go func() {
+			_, lerr := s.router.CallWithReady(ctx, sid, launchCmd, launchArgs, func() { close(sent) })
+			launchDone <- lerr
+			if lerr != nil {
+				initCancel()
+			}
+		}()
+		// Ensure launch/attach bytes are written on the wire before waiting for
+		// initialized and issuing configurationDone.
+		<-sent
+	}
+
+	if _, _, err := s.router.WaitEvent(initCtx, sid, initCursor, func(env dapwire.Envelope) bool {
+		return env.Event == string(dap.EventNameInitializedEvent)
+	}); err != nil {
+		if launchDone != nil {
+			select {
+			case lerr := <-launchDone:
+				if lerr != nil {
+					return nil, lerr
+				}
+			default:
+			}
+		}
+		return nil, fmt.Errorf("waiting for initialized event: %w", err)
+	}
+	return launchDone, nil
 }
 
 func (s *Service) applyInitialBreakpoints(ctx context.Context, sid core.ServerID, bps []BreakpointSpec) error {
@@ -781,8 +817,8 @@ func (s *Service) applyInitialBreakpoints(ctx context.Context, sid core.ServerID
 }
 
 func (s *Service) fetchScopes(ctx context.Context, sid core.ServerID, targetDAPFrame core.DAPID) []ScopeView {
-	scResp, err := s.router.Call(ctx, sid, string(dap.CommandScopesRequest), map[string]any{
-		"frameId": int32(targetDAPFrame),
+	scResp, err := s.router.Call(ctx, sid, string(dap.CommandScopesRequest), dap.ScopesArguments{
+		FrameId: int32(targetDAPFrame),
 	})
 	if err != nil {
 		return nil
@@ -810,8 +846,8 @@ func (s *Service) fetchScopes(ctx context.Context, sid core.ServerID, targetDAPF
 }
 
 func (s *Service) fetchVariables(ctx context.Context, sid core.ServerID, varsRef int32) []VariableView {
-	vResp, err := s.router.Call(ctx, sid, string(dap.CommandVariablesRequest), map[string]any{
-		"variablesReference": varsRef,
+	vResp, err := s.router.Call(ctx, sid, string(dap.CommandVariablesRequest), dap.VariablesArguments{
+		VariablesReference: varsRef,
 	})
 	if err != nil {
 		return nil
@@ -920,6 +956,9 @@ func (s *Service) ListSessions() []router.SessionInfo {
 }
 
 func (s *Service) resolveThread(ctx context.Context, sid core.ServerID, threadVID core.VirtualID) (core.DAPID, core.VirtualID, error) {
+	if threadVID < 0 {
+		return 0, 0, fmt.Errorf("%w: %d", core.ErrUnknownID, threadVID)
+	}
 	if threadVID > 0 {
 		b, err := s.router.Resolve(threadVID, core.KindThread)
 		if err != nil {
@@ -978,9 +1017,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 		maxFrames = 20
 	}
 
-	stResp, err := s.router.Call(ctx, sid, string(dap.CommandStackTraceRequest), map[string]any{
-		"threadId": int32(dapThread),
-		"levels":   maxFrames,
+	stResp, err := s.router.Call(ctx, sid, string(dap.CommandStackTraceRequest), dap.StackTraceArguments{
+		ThreadId: int32(dapThread),
+		Levels:   ptr(int64(maxFrames)),
 	})
 	if err != nil {
 		return nil, err
@@ -1025,7 +1064,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 		}
 	}
 
-	if p.FrameID != nil && p.FrameID.Int64() > 0 {
+	if p.FrameID != nil {
 		b, err := s.router.Resolve(core.VirtualID(p.FrameID.Int64()), core.KindFrame)
 		if err != nil {
 			return nil, err
@@ -1038,7 +1077,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 	}
 
 	// Skip scopes/variables when only 1 frame was requested for compact summary.
-	if maxFrames == 1 && (p.FrameID == nil || p.FrameID.Int64() == 0) {
+	if maxFrames == 1 && p.FrameID == nil {
 		return res, nil
 	}
 
@@ -1060,26 +1099,30 @@ func (s *Service) Step(ctx context.Context, p StepParams) (*StopResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	var cmd string
-	switch p.Mode {
-	case "over", "next":
-		cmd = string(dap.CommandNextRequest)
-	case "in", "stepIn":
-		cmd = string(dap.CommandStepInRequest)
-	case "out", "stepOut":
-		cmd = string(dap.CommandStepOutRequest)
-	default:
-		return nil, fmt.Errorf("invalid step mode %q (expected over, in, or out)", p.Mode)
-	}
 	dapThread, _, err := s.resolveThread(ctx, sid, core.VirtualID(p.ThreadID.Int64()))
 	if err != nil {
 		return nil, err
+	}
+	var cmd string
+	var args any
+	switch p.Mode {
+	case "over", "next":
+		cmd = string(dap.CommandNextRequest)
+		args = dap.NextArguments{ThreadId: int32(dapThread)}
+	case "in", "stepIn":
+		cmd = string(dap.CommandStepInRequest)
+		args = dap.StepInArguments{ThreadId: int32(dapThread)}
+	case "out", "stepOut":
+		cmd = string(dap.CommandStepOutRequest)
+		args = dap.StepOutArguments{ThreadId: int32(dapThread)}
+	default:
+		return nil, fmt.Errorf("invalid step mode %q (expected over, in, or out)", p.Mode)
 	}
 	cursor, err := s.router.EventCursor(sid)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.router.Call(ctx, sid, cmd, map[string]any{"threadId": int32(dapThread)}); err != nil {
+	if _, err := s.router.Call(ctx, sid, cmd, args); err != nil {
 		return nil, err
 	}
 	_ = s.router.MarkContinued(sid)
@@ -1106,7 +1149,7 @@ func (s *Service) Continue(ctx context.Context, p ContinueParams) (*StopResult, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.router.Call(ctx, sid, string(dap.CommandContinueRequest), map[string]any{"threadId": int32(dapThread)}); err != nil {
+	if _, err := s.router.Call(ctx, sid, string(dap.CommandContinueRequest), dap.ContinueArguments{ThreadId: int32(dapThread)}); err != nil {
 		return nil, err
 	}
 	_ = s.router.MarkContinued(sid)
@@ -1125,7 +1168,7 @@ func (s *Service) Pause(ctx context.Context, p PauseParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.router.Call(ctx, sid, string(dap.CommandPauseRequest), map[string]any{"threadId": int32(dapThread)}); err != nil {
+	if _, err := s.router.Call(ctx, sid, string(dap.CommandPauseRequest), dap.PauseArguments{ThreadId: int32(dapThread)}); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Paused session %d thread %d", sid, vid), nil
@@ -1152,7 +1195,7 @@ func (s *Service) Evaluate(ctx context.Context, p EvaluateParams) (*EvaluateResu
 		Expression: p.Expression,
 		Context:    evalCtx,
 	}
-	if p.FrameID != nil && p.FrameID.Int64() > 0 {
+	if p.FrameID != nil {
 		b, err := s.router.Resolve(core.VirtualID(p.FrameID.Int64()), core.KindFrame)
 		if err != nil {
 			return nil, err
@@ -1196,23 +1239,16 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 	out := &BreakpointsResult{SessionID: sid}
 
 	if p.File != "" {
-		s.mu.Lock()
-		m := s.meta[sid]
-		if m != nil {
-			m.lineBPs[p.File] = append([]int(nil), p.Lines...)
-		}
-		s.mu.Unlock()
-
-		bps := make([]map[string]any, 0, len(p.Lines))
+		bps := make([]dap.SourceBreakpoint, 0, len(p.Lines))
 		for _, ln := range p.Lines {
-			bps = append(bps, map[string]any{"line": ln})
+			bps = append(bps, dap.SourceBreakpoint{Line: int64(ln)})
 		}
-		resp, err := s.router.Call(ctx, sid, string(dap.CommandSetBreakpointsRequest), map[string]any{
-			"source": map[string]any{
-				"name": filepath.Base(p.File),
-				"path": p.File,
+		resp, err := s.router.Call(ctx, sid, string(dap.CommandSetBreakpointsRequest), dap.SetBreakpointsArguments{
+			Source: dap.Source{
+				Name: filepath.Base(p.File),
+				Path: p.File,
 			},
-			"breakpoints": bps,
+			Breakpoints: bps,
 		})
 		if err != nil {
 			return nil, err
@@ -1221,6 +1257,11 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 		if err != nil {
 			return nil, err
 		}
+		s.mu.Lock()
+		if m := s.meta[sid]; m != nil {
+			m.lineBPs[p.File] = append([]int(nil), p.Lines...)
+		}
+		s.mu.Unlock()
 		for _, bp := range body.Breakpoints {
 			bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
 			if bp.Line != nil {
@@ -1236,19 +1277,12 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 	}
 
 	if len(p.Functions) > 0 {
-		s.mu.Lock()
-		m := s.meta[sid]
-		if m != nil {
-			m.funcBPs = append([]string(nil), p.Functions...)
-		}
-		s.mu.Unlock()
-
-		fbps := make([]map[string]any, 0, len(p.Functions))
+		fbps := make([]dap.FunctionBreakpoint, 0, len(p.Functions))
 		for _, fn := range p.Functions {
-			fbps = append(fbps, map[string]any{"name": fn})
+			fbps = append(fbps, dap.FunctionBreakpoint{Name: fn})
 		}
-		resp, err := s.router.Call(ctx, sid, string(dap.CommandSetFunctionBreakpointsRequest), map[string]any{
-			"breakpoints": fbps,
+		resp, err := s.router.Call(ctx, sid, string(dap.CommandSetFunctionBreakpointsRequest), dap.SetFunctionBreakpointsArguments{
+			Breakpoints: fbps,
 		})
 		if err != nil {
 			return nil, err
@@ -1257,6 +1291,11 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 		if err != nil {
 			return nil, err
 		}
+		s.mu.Lock()
+		if m := s.meta[sid]; m != nil {
+			m.funcBPs = append([]string(nil), p.Functions...)
+		}
+		s.mu.Unlock()
 		for _, bp := range body.Breakpoints {
 			bv := BreakpointView{Verified: bp.Verified, Message: bp.Message}
 			if bp.Line != nil {
@@ -1289,10 +1328,10 @@ func (s *Service) SetVariable(ctx context.Context, p SetVariableParams) (*SetVar
 	if b.Server != sid {
 		return nil, fmt.Errorf("variable handle %d belongs to session %d, not %d", p.VariablesReference.Int64(), b.Server, sid)
 	}
-	resp, err := s.router.Call(ctx, sid, string(dap.CommandSetVariableRequest), map[string]any{
-		"variablesReference": int32(b.DAP),
-		"name":               p.Name,
-		"value":              p.Value,
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandSetVariableRequest), dap.SetVariableArguments{
+		VariablesReference: int32(b.DAP),
+		Name:               p.Name,
+		Value:              p.Value,
 	})
 	if err != nil {
 		return nil, err
@@ -1357,7 +1396,7 @@ func (s *Service) Info(ctx context.Context, p InfoParams) (string, error) {
 		return b.String(), nil
 
 	case "sources":
-		resp, err := s.router.Call(ctx, sid, string(dap.CommandLoadedSourcesRequest), map[string]any{})
+		resp, err := s.router.Call(ctx, sid, string(dap.CommandLoadedSourcesRequest), dap.LoadedSourcesArguments{})
 		if err != nil {
 			return "", err
 		}
@@ -1377,7 +1416,7 @@ func (s *Service) Info(ctx context.Context, p InfoParams) (string, error) {
 		return b.String(), nil
 
 	case "modules":
-		resp, err := s.router.Call(ctx, sid, string(dap.CommandModulesRequest), map[string]any{})
+		resp, err := s.router.Call(ctx, sid, string(dap.CommandModulesRequest), dap.ModulesArguments{})
 		if err != nil {
 			return "", err
 		}
@@ -1448,8 +1487,8 @@ func (s *Service) SetExceptionBreakpoints(ctx context.Context, p ExceptionBreakp
 	if filters == nil {
 		filters = []string{}
 	}
-	resp, err := s.router.Call(ctx, sid, string(dap.CommandSetExceptionBreakpointsRequest), map[string]any{
-		"filters": filters,
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandSetExceptionBreakpointsRequest), dap.SetExceptionBreakpointsArguments{
+		Filters: filters,
 	})
 	if err != nil {
 		return nil, err
@@ -1494,8 +1533,8 @@ func (s *Service) ExceptionInfo(ctx context.Context, p ExceptionInfoParams) (*Ex
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.router.Call(ctx, sid, string(dap.CommandExceptionInfoRequest), map[string]any{
-		"threadId": int32(dapThread),
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandExceptionInfoRequest), dap.ExceptionInfoArguments{
+		ThreadId: int32(dapThread),
 	})
 	if err != nil {
 		return nil, err
@@ -1543,12 +1582,12 @@ func (s *Service) Disassemble(ctx context.Context, p DisassembleParams) (*Disass
 	if count <= 0 {
 		count = 32
 	}
-	resp, err := s.router.Call(ctx, sid, string(dap.CommandDisassembleRequest), map[string]any{
-		"memoryReference":   p.MemoryReference,
-		"offset":            p.Offset.Int64(),
-		"instructionOffset": p.InstructionOffset.Int64(),
-		"instructionCount":  count,
-		"resolveSymbols":    p.ResolveSymbols,
+	resp, err := s.router.Call(ctx, sid, string(dap.CommandDisassembleRequest), dap.DisassembleArguments{
+		MemoryReference:   p.MemoryReference,
+		Offset:            ptr(p.Offset.Int64()),
+		InstructionOffset: ptr(p.InstructionOffset.Int64()),
+		InstructionCount:  int64(count),
+		ResolveSymbols:    ptr(p.ResolveSymbols),
 	})
 	if err != nil {
 		return nil, err
@@ -1585,6 +1624,8 @@ func (s *Service) Disassemble(ctx context.Context, p DisassembleParams) (*Disass
 
 // Stop terminates or detaches a session.
 func (s *Service) Stop(ctx context.Context, p StopParams) (string, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
 	sid, err := toServerID(p.SessionID)
 	if err != nil {
 		return "", err

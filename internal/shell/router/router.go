@@ -106,9 +106,12 @@ type managedServer struct {
 	conn    *dapwire.Conn
 	router  *Router
 
-	// Sequence allocation and pending waiter registration share pendingMu so
-	// issuing a request and registering its waiter are atomic (BoundaryCustodyFixed).
+	// Sequence allocation, dead flag, and pending waiter registration share
+	// pendingMu so issuing a request, observing shutdown/crash, and registering
+	// a waiter are atomic (BoundaryCustodyConcurrent).
 	pendingMu   sync.Mutex
+	dead        bool
+	deadErr     error
 	nextSeq     int32
 	pending     map[int32]chan ResponseFrame
 	orphanDrops atomic.Uint64
@@ -191,19 +194,28 @@ func (s *managedServer) info() SessionInfo {
 	}
 }
 
-// sendAndWait atomically allocates a sequence number, registers its waiter,
-// sends the DAP request, and waits for the matching response_seq or ctx.Done().
-// No unawaited request and no seq-blind read exist in this transport.
+// sendAndWait atomically checks liveness, allocates a sequence number,
+// registers its waiter, sends the DAP request, and waits for the matching
+// response_seq or ctx.Done(). No unawaited request and no seq-blind read exist
+// in this transport.
 func (s *managedServer) sendAndWait(ctx context.Context, cmd string, args any) (ResponseFrame, error) {
-	s.mu.Lock()
-	phase := s.phase
-	s.mu.Unlock()
-	if phase == PhaseStopped || phase == PhaseCrashed {
-		return ResponseFrame{}, fmt.Errorf("%w: server %d phase=%s", ErrServerNotLive, s.id, phase)
-	}
+	return s.sendAndWaitReady(ctx, cmd, args, nil)
+}
 
+func (s *managedServer) sendAndWaitReady(ctx context.Context, cmd string, args any, onSent func()) (ResponseFrame, error) {
 	ch := make(chan ResponseFrame, 1)
 	s.pendingMu.Lock()
+	if s.dead {
+		err := s.deadErr
+		s.pendingMu.Unlock()
+		if onSent != nil {
+			onSent()
+		}
+		if err == nil {
+			err = fmt.Errorf("%w: server %d", ErrServerNotLive, s.id)
+		}
+		return ResponseFrame{}, err
+	}
 	s.nextSeq++
 	seq := s.nextSeq
 	s.pending[seq] = ch
@@ -217,10 +229,19 @@ func (s *managedServer) sendAndWait(ctx context.Context, cmd string, args any) (
 
 	payload, err := dapwire.BuildRequest(seq, cmd, args)
 	if err != nil {
+		if onSent != nil {
+			onSent()
+		}
 		return ResponseFrame{}, err
 	}
 	if err := s.conn.WriteRaw(payload); err != nil {
+		if onSent != nil {
+			onSent()
+		}
 		return ResponseFrame{}, err
+	}
+	if onSent != nil {
+		onSent()
 	}
 
 	select {
@@ -237,7 +258,8 @@ func (s *managedServer) sendAndWait(ctx context.Context, cmd string, args any) (
 		}
 		return resp, nil
 	case <-ctx.Done():
-		s.bestEffortCancel(seq)
+		// Run cancel asynchronously so a wedged stdin pipe can never block timeout return.
+		go s.bestEffortCancel(seq)
 		return ResponseFrame{}, ctx.Err()
 	}
 }
@@ -247,20 +269,18 @@ func (s *managedServer) bestEffortCancel(reqSeq int32) {
 	if caps.SupportsCancelRequest == nil || !*caps.SupportsCancelRequest {
 		return
 	}
-	s.mu.Lock()
-	phase := s.phase
-	s.mu.Unlock()
-	if phase == PhaseStopped || phase == PhaseCrashed {
+	s.pendingMu.Lock()
+	if s.dead {
+		s.pendingMu.Unlock()
 		return
 	}
-	s.pendingMu.Lock()
 	s.nextSeq++
 	cancelSeq := s.nextSeq
 	s.pendingMu.Unlock()
 	// Cancel is a fire-and-forget protocol hint; we register no waiter so a
 	// late cancel response is cleanly dropped as an unawaited response by pump().
-	payload, err := dapwire.BuildRequest(cancelSeq, string(dap.CommandCancelRequest), map[string]any{
-		"requestId": reqSeq,
+	payload, err := dapwire.BuildRequest(cancelSeq, string(dap.CommandCancelRequest), dap.CancelArguments{
+		RequestId: &reqSeq,
 	})
 	if err == nil {
 		_ = s.conn.WriteRaw(payload)
@@ -326,6 +346,7 @@ func (s *managedServer) markContinued() {
 	s.stopped = false
 	s.stopReason = ""
 	s.mu.Unlock()
+	_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
 }
 
 // pump is the sole reader goroutine for this adapter. It ALWAYS drains the
@@ -365,11 +386,16 @@ func (s *managedServer) pump() {
 
 func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 	var threadVID core.VirtualID
+	evName := dap.EventName(env.Event)
+	// Instantiate the schema-generated event body type via dispatch.gen.go.
+	typedBody := dap.NewEventBody(evName)
+	if typedBody != nil && len(env.Body) > 0 {
+		_ = json.Unmarshal(env.Body, typedBody)
+	}
 
-	switch env.Event {
-	case string(dap.EventNameStoppedEvent):
-		var body dap.StoppedEventBody
-		if err := json.Unmarshal(env.Body, &body); err == nil {
+	switch evName {
+	case dap.EventNameStoppedEvent:
+		if body, ok := typedBody.(*dap.StoppedEventBody); ok {
 			if body.ThreadId != nil {
 				tid := core.DAPID(*body.ThreadId)
 				if vid, verr := s.router.Virtualize(s.id, core.KindThread, tid); verr == nil {
@@ -390,15 +416,22 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 			}
 		}
 
-	case string(dap.EventNameContinuedEvent):
+	case dap.EventNameContinuedEvent:
 		s.mu.Lock()
 		s.stopped = false
 		s.stopReason = ""
 		s.mu.Unlock()
+		_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
 
-	case string(dap.EventNameOutputEvent):
-		var body dap.OutputEventBody
-		if err := json.Unmarshal(env.Body, &body); err == nil && body.Output != "" {
+	case dap.EventNameInvalidatedEvent:
+		if body, ok := typedBody.(*dap.InvalidatedEventBody); ok {
+			s.tombstoneInvalidatedAreas(body.Areas)
+		} else {
+			_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
+		}
+
+	case dap.EventNameOutputEvent:
+		if body, ok := typedBody.(*dap.OutputEventBody); ok && body.Output != "" {
 			cat := body.Category
 			if cat == "" {
 				cat = "console"
@@ -411,13 +444,13 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 			s.mu.Unlock()
 		}
 
-	case string(dap.EventNameTerminatedEvent):
+	case dap.EventNameTerminatedEvent:
 		s.mu.Lock()
 		s.hasTerminated = true
 		s.stopped = false
 		s.mu.Unlock()
 
-	case string(dap.EventNameExitedEvent):
+	case dap.EventNameExitedEvent:
 		s.mu.Lock()
 		s.hasExited = true
 		s.mu.Unlock()
@@ -452,6 +485,34 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 	})
 }
 
+func (s *managedServer) tombstoneInvalidatedAreas(areas []dap.InvalidatedAreas) {
+	if len(areas) == 0 {
+		_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
+		return
+	}
+	var invFrames, invVars bool
+	for _, a := range areas {
+		switch a {
+		case dap.InvalidatedAreasAll:
+			invFrames, invVars = true, true
+		case dap.InvalidatedAreasStacks:
+			invFrames = true
+		case dap.InvalidatedAreasVariables:
+			invVars = true
+		}
+	}
+	var kinds []core.IDKind
+	if invFrames {
+		kinds = append(kinds, core.KindFrame)
+	}
+	if invVars {
+		kinds = append(kinds, core.KindVariable)
+	}
+	if len(kinds) > 0 {
+		_ = s.router.TombstoneKinds(s.id, kinds...)
+	}
+}
+
 func (s *managedServer) handleReadFailure(err error) {
 	s.mu.Lock()
 	wasStopped := s.phase == PhaseStopped
@@ -467,8 +528,13 @@ func (s *managedServer) handleReadFailure(err error) {
 
 	failErr := fmt.Errorf("%w: %w", ErrAdapterCrashed, err)
 	s.pendingMu.Lock()
+	s.dead = true
+	if s.deadErr == nil {
+		s.deadErr = failErr
+	}
+	drainErr := s.deadErr
 	for seq, ch := range s.pending {
-		ch <- ResponseFrame{Err: failErr}
+		ch <- ResponseFrame{Err: drainErr}
 		delete(s.pending, seq)
 	}
 	s.pendingMu.Unlock()
@@ -496,6 +562,20 @@ func (s *managedServer) closeTransport() {
 		s.eventNotify = make(chan struct{})
 		s.mu.Unlock()
 		close(prev)
+
+		stopErr := fmt.Errorf("%w: server %d stopped", ErrServerNotLive, s.id)
+		s.pendingMu.Lock()
+		s.dead = true
+		if s.deadErr == nil {
+			s.deadErr = stopErr
+		}
+		drainErr := s.deadErr
+		for seq, ch := range s.pending {
+			ch <- ResponseFrame{Err: drainErr}
+			delete(s.pending, seq)
+		}
+		s.pendingMu.Unlock()
+
 		_ = s.conn.Close()
 		_ = s.backend.Close()
 		<-s.done
@@ -603,6 +683,21 @@ func (r *Router) Call(ctx context.Context, serverID core.ServerID, cmd string, a
 	return srv.sendAndWait(ctx, cmd, args)
 }
 
+// CallWithReady sends a DAP request, invokes onSent immediately after the frame
+// is written to the adapter stream (or on write failure), and then waits for
+// the matching response_seq. Used to enforce wire ordering when launch/attach
+// must precede configurationDone while its response arrives afterwards.
+func (r *Router) CallWithReady(ctx context.Context, serverID core.ServerID, cmd string, args any, onSent func()) (ResponseFrame, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		if onSent != nil {
+			onSent()
+		}
+		return ResponseFrame{}, err
+	}
+	return srv.sendAndWaitReady(ctx, cmd, args, onSent)
+}
+
 // EventCursor snapshots the current event sequence number on serverID.
 func (r *Router) EventCursor(serverID core.ServerID) (uint64, error) {
 	srv, err := r.server(serverID)
@@ -679,6 +774,15 @@ func (r *Router) Resolve(vid core.VirtualID, expectedKind core.IDKind) (core.Bin
 	return b, nil
 }
 
+// TombstoneKinds invalidates live handles of the specified kinds on serverID
+// (for example KindFrame and KindVariable on resume) without advancing the
+// server epoch or disturbing other kinds or servers.
+func (r *Router) TombstoneKinds(serverID core.ServerID, kinds ...core.IDKind) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.table.TombstoneKinds(serverID, kinds...)
+}
+
 // BumpEpoch advances serverID's incarnation, tombstoning all previous handles
 // so subsequent Resolve calls return core.ErrStaleEpoch.
 func (r *Router) BumpEpoch(serverID core.ServerID) (core.Epoch, error) {
@@ -715,10 +819,11 @@ func (r *Router) Stop(ctx context.Context, serverID core.ServerID, detach bool) 
 
 	dctx, cancel := context.WithTimeout(ctx, cancelTimeout)
 	discDone := make(chan struct{})
+	term := !detach
 	go func() {
 		defer close(discDone)
-		_, _ = srv.sendAndWait(dctx, string(dap.CommandDisconnectRequest), map[string]any{
-			"terminateDebuggee": !detach,
+		_, _ = srv.sendAndWait(dctx, string(dap.CommandDisconnectRequest), dap.DisconnectArguments{
+			TerminateDebuggee: &term,
 		})
 	}()
 	select {

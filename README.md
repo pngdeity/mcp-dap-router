@@ -1,27 +1,27 @@
 # mcp-dap-router
 
-A formally guided, multi-session Debug Adapter Protocol (DAP) router with two
-thin frontends sharing one verified core and imperative shell:
+A multi-session Debug Adapter Protocol (DAP) router with two thin frontends
+sharing one core and imperative shell:
 
 - **`cmd/mcp-dap-router`** — MCP stdio server (with serialized
   `notifications/dap/event` emission) and `--daemon --socket <path>` mode.
 - **`cmd/dapctl`** — zero-context-tax Unix-socket CLI client for shell-capable
   agents and human terminal workflows.
 
-The router's concurrency and identity logic is **specified and machine-checked**
-in three tiers, each with a different tool and a different guarantee.
+Supports GDB (14+/16+/18+), Delve, Bash, and `.NET` (`netcoredbg`). Its
+concurrency and identity logic are additionally model-checked with TLA+
+(TLC + Apalache) and proved with Z3 as part of CI.
 
-**Status: Tiers 0–3 are implemented and passing.** Per-tier detail is in
-[`docs/tiers.md`](docs/tiers.md).
+Per-tier detail is in [`docs/tiers.md`](docs/tiers.md).
 
-## The three tiers
+## Verification layers
 
-| Tier | Subject                        | Method                                             | What it proves                                                                                                                                                                             |
-| ---- | ------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0    | Module scaffold & shell        | `go build`, `go test`                              | The module, router, workflow, MCP/daemon frontends, and tests compile and pass (including real GDB E2E).                                                                                   |
-| 1    | Lifecycle and response custody | TLA+, model-checked by TLC                         | No deadlock or lost-response race across spawning, crashing, and terminating adapters (`CrossServerIsolation`, `OutboxDrains`); no seq-blind response misrouting (`BoundaryCustodyFixed`). |
-| 2    | The ID translation core        | Z3 (SMT)                                           | `(ServerID, DAP_ID) -> VirtualID` is injective and exactly reversible over the full int32 DAP id domain, for all four id kinds, across the whole server space.                             |
-| 3    | The imperative shell           | Schema-generated DAP 1.71.0 types + race/E2E tests | Exhaustive types constrain shape (with pointer optional scalars so `frameId: 0` serializes); tests verify runtime isolation, custody, timeouts, and serialization.                         |
+| Tier | Subject                        | Method                                             | What it checks                                                                                                                                                                              |
+| ---- | ------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Module scaffold & shell        | `go build`, `go test`                              | The module, router, workflow, MCP/daemon frontends, and tests compile and pass (including live GDB and `.NET` E2E).                                                                         |
+| 1    | Lifecycle and response custody | TLA+ (TLC + Apalache)                              | `CrossServerIsolation`, `OutboxDrains`, non-vacuity orphan control, Apalache symbolic check at `MaxRequests=2`, and concurrent `pending[seq]` custody (`BoundaryCustodyConcurrent`).        |
+| 2    | The ID translation core        | Z3 (SMT) transition system                         | Inductive invariant `Inv(S)` over all 7 `core.Table` transitions; derives injectivity, exact reversibility, epoch monotonicity (even at 0 live bindings), and `TombstoneKinds` selectivity. |
+| 3    | The imperative shell           | Schema-generated DAP 1.71.0 types + race/E2E tests | Generated `dap.*Arguments` and `dispatch.gen.go` event bodies (preserving `frameId: 0`); tests verify runtime isolation, custody, timeouts, fast-fail launch, and daemon locking.           |
 
 The split follows a *Functional Core, Imperative Shell* discipline: the pure
 logic carries the proofs, and the I/O layer sits strictly under
@@ -29,11 +29,11 @@ logic carries the proofs, and the I/O layer sits strictly under
 
 ## What is actually checked
 
-`go run ./tools/verify` runs every formal-verification check and reports any
-skipped check as `SKIP` rather than omitting it:
+`go run ./tools/verify` runs every verification check and reports any skipped
+check as `SKIP` rather than omitting it:
 
 ```bash
-go run ./tools/verify            # everything (9 passed, 0 failed, 0 skipped)
+go run ./tools/verify            # everything (12 passed, 0 failed, 0 skipped)
 go run ./tools/verify -list      # what would run
 go run ./tools/verify -tier 1    # one tier
 go run ./tools/verify -name z3-id-mapping
@@ -115,15 +115,17 @@ from superseded epochs return `core.ErrStaleEpoch` distinctly from
 
 ## Known limitations
 
-- **`lifecycle-clean` bounds:** TLC verifies all six safety invariants and
-  `OutboxDrains` exhaustively at `MaxServers = 2, MaxHandles = 2, MaxRequests = 1`
-  (199,547 states, ~4.5s). Larger request bounds (`MaxRequests = 2`) explode
-  explicit-state search; Apalache is vendored for future symbolic checking.
-- **Tier 3 is not formally proved:** Generated types and the `custody_test.go`
-  / `isolation_test.go` / GDB E2E suite narrow the model-to-code gap, but TLC
-  checks the TLA+ models rather than the Go runtime directly.
-- **Tier 2 bounds:** The Z3 proof covers the pure counter-and-map algebra, not
-  concurrency (see [`verify/z3/README.md`](verify/z3/README.md)).
+- **`lifecycle-clean` & `lifecycle-apalache` bounds:** TLC checks all safety
+  invariants and `OutboxDrains` exhaustively at
+  `MaxServers = 2, MaxHandles = 2, MaxRequests = 1`. Apalache checks safety
+  symbolically at `MaxServers = 2, MaxHandles = 2, MaxRequests = 2` up to length
+  6.
+- **Tier 3 is tested, not proved:** Generated `dap.*Arguments` structs,
+  `dispatch.gen.go`, and the race/custody/isolation/E2E test suite narrow the
+  model-to-code gap, but TLC/Apalache check the TLA+ models rather than the Go
+  runtime directly.
+- **Tier 2 bounds:** The Z3 transition-system proof covers the pure
+  counter-and-map algebra, not concurrency (see [`verify/z3/README.md`](verify/z3/README.md)).
 
 ## Documentation
 

@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/pngdeity/mcp-dap-router/internal/shell/daemon"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
@@ -180,19 +182,29 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
 func cmdDaemon(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	svc := workflow.New(router.New(), nil)
 	srv := daemon.New(svc, *sock)
 	if err := srv.Listen(); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "dapctl daemon listening at %s\n", srv.SocketPath())
-	return srv.Serve(ctx)
+	return srv.Serve(sigCtx)
 }
 
 func cmdLaunch(ctx context.Context, args []string) error {
@@ -202,9 +214,16 @@ func cmdLaunch(ctx context.Context, args []string) error {
 	mode := fs.String("mode", "binary", "launch mode: binary or source")
 	path := fs.String("path", "", "program path (.dll for dotnet)")
 	progArgs := fs.String("args", "", "comma-separated program arguments")
+	var repeatArgs stringSliceFlag
+	fs.Var(&repeatArgs, "arg", "program argument (repeatable; preserves commas)")
 	breaks := fs.String("break", "", "comma-separated file:line or function breakpoints")
 	stopEntry := fs.Bool("stop-on-entry", false, "stop at program entry")
 	full := fs.Bool("full", false, "return full context on stop")
+	gdbPath := fs.String("gdb", "", "path to gdb executable")
+	delvePath := fs.String("delve", "", "path to dlv executable")
+	port := fs.String("port", "", "loopback port for delve DAP")
+	bashBinary := fs.String("bash-binary", "", "path to shell-debug-adapter executable")
+	bashAdapter := fs.String("bash-adapter", "", "path to vscode-bash-debug out/bashDebug.js")
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -218,16 +237,25 @@ func cmdLaunch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	launchArgs := splitCSV(*progArgs)
+	if len(repeatArgs) > 0 {
+		launchArgs = append([]string(nil), repeatArgs...)
+	}
 	var res workflow.StopResult
 	err = daemon.Call(ctx, *sock, "launch", workflow.LaunchParams{
-		Debugger:       *debugger,
-		Mode:           *mode,
-		Path:           *path,
-		Args:           splitCSV(*progArgs),
-		Breakpoints:    bps,
-		StopOnEntry:    *stopEntry,
-		FullContext:    *full,
-		NetCoreDbgPath: *netcoredbg,
+		Debugger:        *debugger,
+		Mode:            *mode,
+		Path:            *path,
+		Args:            launchArgs,
+		Breakpoints:     bps,
+		StopOnEntry:     *stopEntry,
+		FullContext:     *full,
+		GDBPath:         *gdbPath,
+		DelvePath:       *delvePath,
+		Port:            *port,
+		BashBinaryPath:  *bashBinary,
+		BashAdapterPath: *bashAdapter,
+		NetCoreDbgPath:  *netcoredbg,
 	}, &res)
 	if err != nil {
 		return err
@@ -433,6 +461,7 @@ func cmdBP(ctx context.Context, args []string) error {
 	session := fs.Int("session", 0, "session ID")
 	file := fs.String("file", "", "source file path")
 	linesRaw := fs.String("lines", "", "comma-separated line numbers")
+	funcsRaw := fs.String("functions", "", "comma-separated function names")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -454,6 +483,7 @@ func cmdBP(ctx context.Context, args []string) error {
 		SessionID: workflow.FlexInt(*session),
 		File:      *file,
 		Lines:     lines,
+		Functions: splitCSV(*funcsRaw),
 	}, &res); err != nil {
 		return err
 	}

@@ -56,9 +56,9 @@ java -cp bin/tla2tools.jar tlc2.TLC -help | rg 'Version'   # expect TLC 2.19
 The `tla2tools.jar` checksum is also recorded in `schema/SHA256SUMS`. Apalache
 is not yet pinned there; if you rely on it, add its checksum.
 
-Only TLC is needed to run the checks the driver performs today. Apalache is
-installed for symbolic checking, but the modules in `spec/` currently lack the
-`VARIABLE` type annotations it requires, so it will refuse them as-is.
+Only TLC is needed for explicit-state Tier 1 checks; Apalache runs the
+`lifecycle-apalache` symbolic check against `spec/lifecycle/DapLifecycleApalache.tla`
+at `MaxRequests = 2`.
 
 ### The mandatory `JDK_JAVA_OPTIONS` override
 
@@ -105,8 +105,8 @@ Individual commands, and what each tier does and does not prove, are in
   so the expected verdict matters and the state number is informational. If you
   see a different count from the one in `docs/`, check the verdict first.
 - `spec/lifecycle/DapLifecycle.cfg` checks cleanly with `OutboxDrains` enabled
-  at `MaxServers=2, MaxHandles=2, MaxRequests=1`; larger request bounds require
-  symbolic checking. See `TASKS.md`.
+  at `MaxServers=2, MaxHandles=2, MaxRequests=1`; `DapLifecycleApalache.tla`
+  checks `MaxRequests=2` symbolically in Apalache (`length=6`).
 
 ## Scope
 

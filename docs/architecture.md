@@ -1,11 +1,12 @@
 # Architecture
 
-The project is an MCP server that multiplexes one MCP client onto N backend DAP
-(Debug Adapter Protocol) servers. `handoff.md` mandates a Functional Core /
-Imperative Shell split, with the core's correctness carried by formal proof
-rather than by testing. This document records the shape that split actually
-took and the reasoning behind it, so the division is not re-litigated every
-time a new piece of I/O wants to live somewhere convenient.
+The project is a multi-session Debug Adapter Protocol (DAP) router with MCP
+and CLI (`dapctl`) frontends that multiplexes onto N backend DAP adapters. It
+follows a Functional Core / Imperative Shell split, with the pure core's
+identity invariants checked by Z3 and the router's concurrency models checked
+by TLA+ (TLC and Apalache). This document records the shape that split took and
+the reasoning behind it, so the division is not re-litigated every time a new
+piece of I/O wants to live somewhere convenient.
 
 ## The two halves
 

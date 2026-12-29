@@ -13,22 +13,33 @@ dependency `github.com/modelcontextprotocol/go-sdk v1.9.1` (with populated
 
 **Done and verified.** Both models pass all checks in `go run ./tools/verify`:
 
-- `spec/lifecycle` (`lifecycle-clean`): passes all six safety invariants
-  (including `CrossServerIsolation`) and `PROPERTIES OutboxDrains` exhaustively
-  at `MaxServers = 2, MaxHandles = 2, MaxRequests = 1` (199,547 states generated,
-  ~4.5s in TLC).
-- `spec/boundary`: all four runs (`custody-clean`, `custody-defect-reachable`,
-  `custody-orphan-reachable`, `custody-fix-holds`) pass their expected verdicts.
+- `spec/lifecycle`:
+  - `lifecycle-clean`: passes all safety invariants (including non-vacuous
+    `AnsweredWasInflight` via `everIssued` and epoch-guarded `Pump`) plus
+    `PROPERTIES OutboxDrains` exhaustively at
+    `MaxServers = 2, MaxHandles = 2, MaxRequests = 1` in TLC.
+  - `lifecycle-orphan-control`: confirms unissued orphan injection violates
+    `NoOrphanResponses`.
+  - `lifecycle-apalache`: checks `SafetyInvariants` symbolically in Apalache at
+    `MaxServers = 2, MaxHandles = 2, MaxRequests = 2` (length 6).
+- `spec/boundary`: all five runs (`custody-clean`, `custody-defect-reachable`,
+  `custody-orphan-reachable`, `custody-fix-holds`, `custody-concurrent-holds`)
+  pass their expected verdicts, including the concurrent `pending[seq]` model.
 
 ## Tier 2 — the functional core (Z3)
 
-**Done and verified.** `verify/z3/id_mapping.py` discharges nine obligations
-over the full int32 DAP id domain, all four id kinds, and the full server space
-with five negative controls.
+**Done and verified.** `verify/z3/id_mapping.py` proves an inductive
+transition-system invariant `Inv(S)` across `Init` and all seven `core.Table`
+transitions, derives nine post-state theorems (injectivity, reversibility,
+counter monotonicity, cross-kind separation, signed int32 safety, strict epoch
+monotonicity even at zero live bindings, selective `TombstoneKinds`, dealloc
+safety, and cross-server isolation), and runs five transition-mutation negative
+controls (`22/22` checks proved).
 
-`internal/core` implements `Table.Virtualize`, `Table.Resolve`,
-`Table.BumpEpoch`, and `Table.ReleaseServer` with mechanical purity enforcement
-(`internal/core/purity_test.go`). `internal/contract` embeds `core.json` and
+`internal/core` tracks per-server epochs directly (`map[ServerID]Epoch`),
+validates epochs in `Virtualize`, advances epochs monotonically in `BumpEpoch`
+even with zero live bindings, and implements `TombstoneKinds`, enforced pure by
+`internal/core/purity_test.go`. `internal/contract` embeds `core.json` and
 verifies compiled constants and behaviors at test time.
 
 ## Tier 3 — the imperative shell

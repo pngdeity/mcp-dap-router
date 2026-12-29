@@ -17,9 +17,8 @@ include_tasks_lint: true
 languages:
 - go
 license_type: Apache-2.0
-repo_description: Formally verified MCP-to-DAP router and dapctl CLI with TLA+ lifecycle/custody
-    models and Z3 ID-mapping proofs
-repo_name: mcp-dap-server-formally-verified
+repo_description: Multi-session Debug Adapter Protocol (DAP) router with MCP server and dapctl CLI
+repo_name: mcp-dap-router
 use_apm: false
 use_codeowners: false
 use_commitizen: true

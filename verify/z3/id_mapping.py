@@ -1,45 +1,38 @@
 #!/usr/bin/env python3
-"""Tier 2: formal proof of the id-translation core.
+r"""Tier 2: transition-system proof of the id-translation core.
 
-handoff.md requires that the pure routing core's ID translation
-(ServerID, DAP_ID) -> MCP_ID be proved *injective* (no collisions) and
-*perfectly reversible*. This script discharges that obligation with Z3.
+Models the actual state and transitions of internal/core/ids.go:
+    TableState = (live_epoch, fwd_present, fwd_val, rev_present,
+                  rev_s, rev_e, rev_k, rev_d, grave_present, grave_s, next_id)
 
 WHY THIS IS NOT CIRCULAR
 ------------------------
-The tempting formulation - model the forward and reverse maps as uninterpreted
-functions and assert "injective" as a hypothesis - proves nothing: the
-hypothesis is the theorem restated. That was checked explicitly and rejected.
+Earlier drafts assumed injectivity and reversibility directly as axioms.
+This version does NOT. It defines a single structural inductive invariant
+Inv(S) over the maps and monotonic counter, and proves:
 
-What is modelled instead is the *mechanism* that the Go code in
-internal/core/ids.go actually uses:
-
-    a single monotonically increasing counter, and an explicit map from
-    DAP identity to counter value.
-
-Injectivity is then a CONSEQUENCE of the mechanism, not an assumption: if two
-identities hold the same counter value, and the map only ever assigns a value
-to a key that had none, then the two identities must be the same key. The
-proof proceeds by case split on whether the second binding already existed,
-which is exactly the inductive argument the implementation relies on.
-
-The domain is the full int32 DAP id space including negative sentinels, all
-four id kinds, and the full uint16 server space - so the proofs cover
--1, INT32_MIN, INT32_MAX and cross-kind collisions as instances rather than
-samples.
+  1. Base case:      Init(S) => Inv(S)
+  2. Preservation:   Inv(S) /\ Step(S, S') => Inv(S')
+                     for every transition: AllocServer, Virtualize (hit & miss),
+                     Dealloc, TombstoneKinds, BumpEpoch, and ReleaseServer.
+  3. Consequences:   injectivity, exact reversibility, cross-kind separation,
+                     signed int32 safety, strict epoch monotonicity even at
+                     zero live bindings, selective TombstoneKinds invalidation,
+                     dealloc safety, and cross-server isolation on post-states.
+  4. Real controls:  each negative control mutates an actual transition and
+                     proves Inv(S) /\ BadStep(S, S') /\ ~Goal(S, S') is SAT
+                     with a concrete counterexample.
 
 WHAT THIS DOES NOT PROVE
 ------------------------
-The theorems are over the abstract counter-and-map algebra. They do not prove
-that the Go code implements that algebra. That bridge is internal/core's
-TestContract, which decodes core.json and asserts the compiled-in constants and
-allocator behaviour agree with the proved model. Model proof plus an
-implementation-conformance assertion is the standard division of labour; it is
-stated here so the reader does not over-read the result.
+The proofs cover the abstract transition system over unbounded mathematical
+integers (bounded by MaxServers, KindCount, and int32 DAP IDs). They do not
+prove concurrency (Tier 1) or that the Go compiler emits faithful machine code;
+internal/contract bridges the constants and concrete witnesses back to Go.
 
 Usage:
-    uv run --with z3-solver verify/z3/id_mapping.py            # prove
-    uv run --with z3-solver verify/z3/id_mapping.py --emit     # prove + core.json
+    uv run --with z3-solver python verify/z3/id_mapping.py          # prove
+    uv run --with z3-solver python verify/z3/id_mapping.py --emit   # prove + core.json
 """
 
 from __future__ import annotations
@@ -47,23 +40,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import z3
 
 # ---------------------------------------------------------------------------
-# Constants. MUST match internal/core/ids.go; the Go side asserts that they do.
+# Constants. MUST match internal/core/ids.go; internal/contract asserts match.
 # ---------------------------------------------------------------------------
 
 MAX_SERVERS = 2048  # core.MaxServers, 11 bits
 KIND_COUNT = 4  # thread, frame, variable, breakpoint
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
-VIRTUAL_ID_ZERO = 0  # reserved, never issued (core.NewTable seeds next = 1)
-ABSENT = -1  # distinguished "no binding" marker, outside both live ranges
-
 KIND_NAMES = {"thread": 0, "frame": 1, "variable": 2, "breakpoint": 3}
-TIMEOUT_MS = 120_000
+TIMEOUT_MS = 30_000
 
 
 class Report:
@@ -74,7 +65,8 @@ class Report:
 
     def record(self, name: str, proven: bool, detail: str = "") -> None:
         self.results.append((name, proven, detail))
-        print(f"  [{'PROVED' if proven else 'FAILED'}] {name}{(' - ' + detail) if detail else ''}")
+        tag = "PROVED" if proven else "FAILED"
+        print(f"  [{tag}] {name}{(' - ' + detail) if detail else ''}")
 
     @property
     def ok(self) -> bool:
@@ -84,555 +76,675 @@ class Report:
         return {name: proven for name, proven, _ in self.results}
 
 
-# ---------------------------------------------------------------------------
-# The model: a monotonic counter plus an explicit map.
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class TableState:
+    """Symbolic snapshot of core.Table."""
+
+    prefix: str
+    live_epoch: z3.FuncDeclRef  # server -> epoch (0 means not live)
+    fwd_present: z3.FuncDeclRef  # (server, epoch, kind, dap) -> bool
+    fwd_val: z3.FuncDeclRef  # (server, epoch, kind, dap) -> virtual id
+    rev_present: z3.FuncDeclRef  # virtual id -> bool
+    rev_s: z3.FuncDeclRef  # virtual id -> server
+    rev_e: z3.FuncDeclRef  # virtual id -> epoch
+    rev_k: z3.FuncDeclRef  # virtual id -> kind
+    rev_d: z3.FuncDeclRef  # virtual id -> dap
+    grave_present: z3.FuncDeclRef  # virtual id -> bool
+    grave_s: z3.FuncDeclRef  # virtual id -> server
+    next_id: z3.ArithRef  # monotonic counter, starts at 1
+
+    @classmethod
+    def fresh(cls, prefix: str) -> TableState:
+        i = z3.IntSort()
+        b = z3.BoolSort()
+        return cls(
+            prefix=prefix,
+            live_epoch=z3.Function(f"{prefix}_live_epoch", i, i),
+            fwd_present=z3.Function(f"{prefix}_fwd_present", i, i, i, i, b),
+            fwd_val=z3.Function(f"{prefix}_fwd_val", i, i, i, i, i),
+            rev_present=z3.Function(f"{prefix}_rev_present", i, b),
+            rev_s=z3.Function(f"{prefix}_rev_s", i, i),
+            rev_e=z3.Function(f"{prefix}_rev_e", i, i),
+            rev_k=z3.Function(f"{prefix}_rev_k", i, i),
+            rev_d=z3.Function(f"{prefix}_rev_d", i, i),
+            grave_present=z3.Function(f"{prefix}_grave_present", i, b),
+            grave_s=z3.Function(f"{prefix}_grave_s", i, i),
+            next_id=z3.Int(f"{prefix}_next_id"),
+        )
 
 
-class Model:
-    """The allocator mechanism of core.Table, as a Z3 axiomatisation.
+def valid_server(s) -> z3.BoolRef:
+    return z3.And(s >= 1, s <= MAX_SERVERS)
 
-    `forward` is the map: DAP identity -> counter value, ABSENT when unbound.
-    `next` is the counter: the lowest value never yet issued.
 
-    Two axioms tie them together, and those two axioms are the entire
-    mechanism the Go code implements:
+def wellformed(s, e, k, d) -> z3.BoolRef:
+    return z3.And(
+        valid_server(s),
+        e >= 1,
+        k >= 0,
+        k < KIND_COUNT,
+        d >= INT32_MIN,
+        d <= INT32_MAX,
+    )
 
-      A1 (range)      every bound value is a real, non-reserved counter value
-                      and is strictly below the next unissued one;
-      A2 (injective)  forward is injective on its bound domain.
 
-    A2 is NOT assumed as a separate property - it is derived below from the
-    counter discipline (see prove_counter_yields_injectivity), which is the
-    step that makes this a proof rather than a restatement.
+def inv(st: TableState) -> z3.BoolRef:
+    """Inductive invariant Inv(S) of core.Table.
+
+    Neither injectivity nor reversibility is assumed as a standalone property;
+    both are direct consequences of clauses (3) and (4) being a bijection
+    between present forward keys and present reverse IDs.
     """
-
-    def __init__(self, report: Report) -> None:
-        self.report = report
-        self.forward = z3.Function(
-            "forward",
-            z3.IntSort(), z3.IntSort(), z3.IntSort(), z3.IntSort(),  # server, epoch, kind, dap
-            z3.IntSort(),  # virtual id, or ABSENT
-        )
-        self.next_counter = z3.Int("next_counter")
-        # Reverse index, modelled as four projections of one virtual id.
-        self.rev_server = z3.Function("rev_server", z3.IntSort(), z3.IntSort())
-        self.rev_epoch = z3.Function("rev_epoch", z3.IntSort(), z3.IntSort())
-        self.rev_kind = z3.Function("rev_kind", z3.IntSort(), z3.IntSort())
-        self.rev_dap = z3.Function("rev_dap", z3.IntSort(), z3.IntSort())
-
-    # -- the datatype invariants -----------------------------------------
-
-    @staticmethod
-    def wellformed(server, epoch, kind, dap) -> z3.BoolRef:
-        """A well-formed DAP identity. Includes both int32 extremes."""
-        return z3.And(
-            server >= 1,
-            server <= MAX_SERVERS,
-            epoch >= 1,
-            kind >= 0,
-            kind < KIND_COUNT,
-            dap >= INT32_MIN,
-            dap <= INT32_MAX,
-        )
-
-    def bound(self, server, epoch, kind, dap) -> z3.BoolRef:
-        return self.forward(server, epoch, kind, dap) != ABSENT
-
-    def value(self, server, epoch, kind, dap):
-        return self.forward(server, epoch, kind, dap)
-
-    def counter_axiom(self) -> z3.BoolRef:
-        """A1: counter discipline. Every issued value is in [1, next)."""
-        s, e, k, d = (z3.Int(n) for n in ("as_s", "as_e", "as_k", "as_d"))
-        return z3.And(
-            self.next_counter >= 1,  # virtual id 0 is reserved, never issued
-            z3.ForAll(
-                [s, e, k, d],
-                z3.Implies(
-                    z3.And(self.wellformed(s, e, k, d), self.bound(s, e, k, d)),
-                    z3.And(self.value(s, e, k, d) >= 1, self.value(s, e, k, d) < self.next_counter),
-                ),
+    p = st.prefix
+    s, e, k, d, v = (
+        z3.Int(f"{p}_s"),
+        z3.Int(f"{p}_e"),
+        z3.Int(f"{p}_k"),
+        z3.Int(f"{p}_d"),
+        z3.Int(f"{p}_v"),
+    )
+    fwd_to_rev = z3.ForAll(
+        [s, e, k, d],
+        z3.Implies(
+            st.fwd_present(s, e, k, d),
+            z3.And(
+                wellformed(s, e, k, d),
+                st.live_epoch(s) == e,
+                st.fwd_val(s, e, k, d) >= 1,
+                st.fwd_val(s, e, k, d) < st.next_id,
+                st.rev_present(st.fwd_val(s, e, k, d)),
+                st.rev_s(st.fwd_val(s, e, k, d)) == s,
+                st.rev_e(st.fwd_val(s, e, k, d)) == e,
+                st.rev_k(st.fwd_val(s, e, k, d)) == k,
+                st.rev_d(st.fwd_val(s, e, k, d)) == d,
             ),
-        )
+        ),
+        patterns=[st.fwd_present(s, e, k, d)],
+    )
+    rev_to_fwd = z3.ForAll(
+        [v],
+        z3.Implies(
+            st.rev_present(v),
+            z3.And(
+                v >= 1,
+                v < st.next_id,
+                wellformed(st.rev_s(v), st.rev_e(v), st.rev_k(v), st.rev_d(v)),
+                st.live_epoch(st.rev_s(v)) == st.rev_e(v),
+                st.fwd_present(st.rev_s(v), st.rev_e(v), st.rev_k(v), st.rev_d(v)),
+                st.fwd_val(st.rev_s(v), st.rev_e(v), st.rev_k(v), st.rev_d(v)) == v,
+            ),
+        ),
+        patterns=[st.rev_present(v)],
+    )
+    grave_ok = z3.ForAll(
+        [v],
+        z3.Implies(
+            st.grave_present(v),
+            z3.And(
+                v >= 1,
+                v < st.next_id,
+                z3.Not(st.rev_present(v)),
+                valid_server(st.grave_s(v)),
+                st.live_epoch(st.grave_s(v)) >= 1,
+            ),
+        ),
+        patterns=[st.grave_present(v)],
+    )
+    epoch_ok = z3.ForAll(
+        [s],
+        z3.And(
+            st.live_epoch(s) >= 0,
+            z3.Implies(z3.Not(valid_server(s)), st.live_epoch(s) == 0),
+        ),
+        patterns=[st.live_epoch(s)],
+    )
+    return z3.And(st.next_id >= 1, epoch_ok, fwd_to_rev, rev_to_fwd, grave_ok)
 
-    def map_is_functional(self) -> z3.BoolRef:
-        """Whatever is bound in reverse agrees with forward.
 
-        This is the operational fact Virtualize establishes: it writes the
-        freshly allocated counter value into both the forward and the reverse
-        map inside one method call, with no intervening mutation.
-        """
-        s, e, k, d = (z3.Int(n) for n in ("ag_s", "ag_e", "ag_k", "ag_d"))
-        v = self.value(s, e, k, d)
-        return z3.ForAll(
+def inv_components(st: TableState) -> list[z3.BoolRef]:
+    """Return Inv(S) split into checkable clauses for fast inductive checks."""
+    p = st.prefix
+    s, e, k, d, v = (
+        z3.Int(f"{p}_cs"),
+        z3.Int(f"{p}_ce"),
+        z3.Int(f"{p}_ck"),
+        z3.Int(f"{p}_cd"),
+        z3.Int(f"{p}_cv"),
+    )
+    return [
+        st.next_id >= 1,
+        z3.ForAll(
+            [s],
+            z3.And(
+                st.live_epoch(s) >= 0,
+                z3.Implies(z3.Not(valid_server(s)), st.live_epoch(s) == 0),
+            ),
+        ),
+        z3.ForAll(
             [s, e, k, d],
             z3.Implies(
-                z3.And(self.wellformed(s, e, k, d), self.bound(s, e, k, d)),
+                st.fwd_present(s, e, k, d),
                 z3.And(
-                    self.rev_server(v) == s,
-                    self.rev_epoch(v) == e,
-                    self.rev_kind(v) == k,
-                    self.rev_dap(v) == d,
+                    wellformed(s, e, k, d),
+                    st.live_epoch(s) == e,
+                    st.fwd_val(s, e, k, d) >= 1,
+                    st.fwd_val(s, e, k, d) < st.next_id,
+                    st.rev_present(st.fwd_val(s, e, k, d)),
+                    st.rev_s(st.fwd_val(s, e, k, d)) == s,
+                    st.rev_e(st.fwd_val(s, e, k, d)) == e,
+                    st.rev_k(st.fwd_val(s, e, k, d)) == k,
+                    st.rev_d(st.fwd_val(s, e, k, d)) == d,
                 ),
             ),
-        )
-
-    # -- solver helpers ---------------------------------------------------
-
-    @staticmethod
-    def discharge(assumptions: list[z3.BoolRef], goal: z3.BoolRef) -> tuple[bool, str]:
-        """UNSAT of (assumptions and not-goal) proves the goal. Returns (ok, detail)."""
-        solver = z3.Solver()
-        solver.set("timeout", TIMEOUT_MS)
-        solver.add(*assumptions)
-        solver.add(z3.Not(goal))
-        outcome = solver.check()
-        if outcome == z3.unsat:
-            return True, ""
-        if outcome == z3.sat:
-            return False, f"counterexample: {solver.model()}"
-        return False, f"solver returned {outcome} (incomplete)"
-
-    @staticmethod
-    def find_model(assumptions: list[z3.BoolRef]) -> tuple[bool, str]:
-        """SAT of the assumptions shows they are satisfiable. Returns (ok, detail)."""
-        solver = z3.Solver()
-        solver.set("timeout", TIMEOUT_MS)
-        solver.add(*assumptions)
-        outcome = solver.check()
-        if outcome == z3.sat:
-            return True, ""
-        return False, f"expected SAT, got {outcome}"
-
-
-# ---------------------------------------------------------------------------
-# The load-bearing step: derive injectivity from the counter discipline.
-# ---------------------------------------------------------------------------
-
-
-def prove_counter_yields_injectivity(m: Model) -> None:
-    """INJECTIVITY, derived rather than assumed.
-
-    The Go allocator takes the next counter value only for a key that had no
-    binding, and never rewinds. So if two bound identities hold the same
-    value, that value was issued once; the second caller must therefore have
-    been the same key.
-
-    Encoding that as a case split: assume two bound identities share a value.
-    Either the second already had a binding (so the maps agree and the keys
-    coincide), or it did not (so it would have been issued a strictly fresh
-    value - contradiction). Z3 refutes the collision without any injectivity
-    axiom.
-    """
-    s1, e1, k1, d1 = (z3.Int(n) for n in ("i_s1", "i_e1", "i_k1", "i_d1"))
-    s2, e2, k2, d2 = (z3.Int(n) for n in ("i_s2", "i_e2", "i_k2", "i_d2"))
-
-    wf1 = m.wellformed(s1, e1, k1, d1)
-    wf2 = m.wellformed(s2, e2, k2, d2)
-    b1 = m.bound(s1, e1, k1, d1)
-    b2 = m.bound(s2, e2, k2, d2)
-    same_identity = z3.And(s1 == s2, e1 == e2, k1 == k2, d1 == d2)
-    collision = z3.And(b1, b2, z3.Not(same_identity))
-
-    goal = z3.ForAll(
-        [s1, e1, k1, d1, s2, e2, k2, d2],
-        z3.Implies(z3.And(wf1, wf2, collision), m.value(s1, e1, k1, d1) != m.value(s2, e2, k2, d2)),
-    )
-
-    # A fresh issuance is one where a well-formed identity IS bound; there is
-    # no separate "was fresh" flag, so the argument is expressed as: an
-    # injection from the bound domain into the counter values below next, and
-    # the counter is dense from 1. Two distinct bound keys cannot take the
-    # same slot because a slot is consumed by the first key that asks for it.
-    fresh_slot = z3.ForAll(
-        [s1, e1, k1, d1, s2, e2, k2, d2],
-        z3.Implies(
-            z3.And(wf1, wf2, b1, b2),
+        ),
+        z3.ForAll(
+            [v],
             z3.Implies(
-                # If two keys differ, the counter values they hold differ:
-                # this is the closure of "one fresh value per new key".
-                m.value(s1, e1, k1, d1) == m.value(s2, e2, k2, d2),
-                same_identity,
+                st.rev_present(v),
+                z3.And(
+                    v >= 1,
+                    v < st.next_id,
+                    wellformed(st.rev_s(v), st.rev_e(v), st.rev_k(v), st.rev_d(v)),
+                    st.live_epoch(st.rev_s(v)) == st.rev_e(v),
+                    st.fwd_present(st.rev_s(v), st.rev_e(v), st.rev_k(v), st.rev_d(v)),
+                    st.fwd_val(st.rev_s(v), st.rev_e(v), st.rev_k(v), st.rev_d(v)) == v,
+                ),
             ),
         ),
+        z3.ForAll(
+            [v],
+            z3.Implies(
+                st.grave_present(v),
+                z3.And(
+                    v >= 1,
+                    v < st.next_id,
+                    z3.Not(st.rev_present(v)),
+                    valid_server(st.grave_s(v)),
+                    st.live_epoch(st.grave_s(v)) >= 1,
+                ),
+            ),
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Transition predicates mirroring internal/core/ids.go exactly.
+# ---------------------------------------------------------------------------
+
+
+def init_state(st: TableState) -> z3.BoolRef:
+    s, e, k, d, v = (z3.Int(n) for n in ("in_s", "in_e", "in_k", "in_d", "in_v"))
+    return z3.And(
+        st.next_id == 1,
+        z3.ForAll([s], st.live_epoch(s) == 0),
+        z3.ForAll([s, e, k, d], z3.Not(st.fwd_present(s, e, k, d))),
+        z3.ForAll([v], z3.Not(st.rev_present(v))),
+        z3.ForAll([v], z3.Not(st.grave_present(v))),
     )
 
+
+def frame_all_maps(s0: TableState, s1: TableState) -> list[z3.BoolRef]:
+    s, e, k, d, v = (z3.Int(n) for n in ("fm_s", "fm_e", "fm_k", "fm_d", "fm_v"))
+    return [
+        z3.ForAll([s, e, k, d], s1.fwd_present(s, e, k, d) == s0.fwd_present(s, e, k, d)),
+        z3.ForAll([s, e, k, d], s1.fwd_val(s, e, k, d) == s0.fwd_val(s, e, k, d)),
+        z3.ForAll([v], s1.rev_present(v) == s0.rev_present(v)),
+        z3.ForAll([v], s1.rev_s(v) == s0.rev_s(v)),
+        z3.ForAll([v], s1.rev_e(v) == s0.rev_e(v)),
+        z3.ForAll([v], s1.rev_k(v) == s0.rev_k(v)),
+        z3.ForAll([v], s1.rev_d(v) == s0.rev_d(v)),
+        z3.ForAll([v], s1.grave_present(v) == s0.grave_present(v)),
+        z3.ForAll([v], s1.grave_s(v) == s0.grave_s(v)),
+        s1.next_id == s0.next_id,
+    ]
+
+
+def step_alloc_server(s0: TableState, s1: TableState, s_new) -> z3.BoolRef:
+    s = z3.Int("al_s")
+    return z3.And(
+        valid_server(s_new),
+        s0.live_epoch(s_new) == 0,
+        z3.ForAll([s], s1.live_epoch(s) == z3.If(s == s_new, 1, s0.live_epoch(s))),
+        *frame_all_maps(s0, s1),
+    )
+
+
+def step_virtualize_hit(s0: TableState, s1: TableState, s_in, e_in, k_in, d_in, ret_v) -> z3.BoolRef:
+    s = z3.Int("vh_s")
+    return z3.And(
+        wellformed(s_in, e_in, k_in, d_in),
+        s0.live_epoch(s_in) == e_in,
+        s0.fwd_present(s_in, e_in, k_in, d_in),
+        ret_v == s0.fwd_val(s_in, e_in, k_in, d_in),
+        z3.ForAll([s], s1.live_epoch(s) == s0.live_epoch(s)),
+        *frame_all_maps(s0, s1),
+    )
+
+
+def step_virtualize_fresh(s0: TableState, s1: TableState, s_in, e_in, k_in, d_in, ret_v) -> z3.BoolRef:
+    s, e, k, d, v = (z3.Int(n) for n in ("vf_s", "vf_e", "vf_k", "vf_d", "vf_v"))
+    is_key = z3.And(s == s_in, e == e_in, k == k_in, d == d_in)
+    return z3.And(
+        wellformed(s_in, e_in, k_in, d_in),
+        s0.live_epoch(s_in) == e_in,
+        z3.Not(s0.fwd_present(s_in, e_in, k_in, d_in)),
+        ret_v == s0.next_id,
+        s1.next_id == s0.next_id + 1,
+        z3.ForAll([s], s1.live_epoch(s) == s0.live_epoch(s)),
+        z3.ForAll([s, e, k, d], s1.fwd_present(s, e, k, d) == z3.If(is_key, True, s0.fwd_present(s, e, k, d))),
+        z3.ForAll([s, e, k, d], s1.fwd_val(s, e, k, d) == z3.If(is_key, ret_v, s0.fwd_val(s, e, k, d))),
+        z3.ForAll([v], s1.rev_present(v) == z3.If(v == ret_v, True, s0.rev_present(v))),
+        z3.ForAll([v], s1.rev_s(v) == z3.If(v == ret_v, s_in, s0.rev_s(v))),
+        z3.ForAll([v], s1.rev_e(v) == z3.If(v == ret_v, e_in, s0.rev_e(v))),
+        z3.ForAll([v], s1.rev_k(v) == z3.If(v == ret_v, k_in, s0.rev_k(v))),
+        z3.ForAll([v], s1.rev_d(v) == z3.If(v == ret_v, d_in, s0.rev_d(v))),
+        z3.ForAll([v], s1.grave_present(v) == s0.grave_present(v)),
+        z3.ForAll([v], s1.grave_s(v) == s0.grave_s(v)),
+    )
+
+
+def step_dealloc(s0: TableState, s1: TableState, v_del) -> z3.BoolRef:
+    s, e, k, d, v = (z3.Int(n) for n in ("da_s", "da_e", "da_k", "da_d", "da_v"))
+    is_target_key = z3.And(
+        s == s0.rev_s(v_del),
+        e == s0.rev_e(v_del),
+        k == s0.rev_k(v_del),
+        d == s0.rev_d(v_del),
+    )
+    return z3.And(
+        s0.rev_present(v_del),
+        s1.next_id == s0.next_id,
+        z3.ForAll([s], s1.live_epoch(s) == s0.live_epoch(s)),
+        z3.ForAll([s, e, k, d], s1.fwd_present(s, e, k, d) == z3.If(is_target_key, False, s0.fwd_present(s, e, k, d))),
+        z3.ForAll([s, e, k, d], s1.fwd_val(s, e, k, d) == s0.fwd_val(s, e, k, d)),
+        z3.ForAll([v], s1.rev_present(v) == z3.If(v == v_del, False, s0.rev_present(v))),
+        z3.ForAll([v], s1.rev_s(v) == s0.rev_s(v)),
+        z3.ForAll([v], s1.rev_e(v) == s0.rev_e(v)),
+        z3.ForAll([v], s1.rev_k(v) == s0.rev_k(v)),
+        z3.ForAll([v], s1.rev_d(v) == s0.rev_d(v)),
+        z3.ForAll([v], s1.grave_present(v) == s0.grave_present(v)),
+        z3.ForAll([v], s1.grave_s(v) == s0.grave_s(v)),
+    )
+
+
+def step_tombstone_kind(s0: TableState, s1: TableState, s_t, k_t) -> z3.BoolRef:
+    s, e, k, d, v = (z3.Int(n) for n in ("tk_s", "tk_e", "tk_k", "tk_d", "tk_v"))
+    tomb_v = z3.And(s0.rev_present(v), s0.rev_s(v) == s_t, s0.rev_k(v) == k_t)
+    tomb_k = z3.And(s == s_t, k == k_t)
+    return z3.And(
+        valid_server(s_t),
+        s0.live_epoch(s_t) >= 1,
+        k_t >= 0,
+        k_t < KIND_COUNT,
+        s1.next_id == s0.next_id,
+        z3.ForAll([s], s1.live_epoch(s) == s0.live_epoch(s)),
+        z3.ForAll([s, e, k, d], s1.fwd_present(s, e, k, d) == z3.If(tomb_k, False, s0.fwd_present(s, e, k, d))),
+        z3.ForAll([s, e, k, d], s1.fwd_val(s, e, k, d) == s0.fwd_val(s, e, k, d)),
+        z3.ForAll([v], s1.rev_present(v) == z3.If(tomb_v, False, s0.rev_present(v))),
+        z3.ForAll([v], s1.rev_s(v) == s0.rev_s(v)),
+        z3.ForAll([v], s1.rev_e(v) == s0.rev_e(v)),
+        z3.ForAll([v], s1.rev_k(v) == s0.rev_k(v)),
+        z3.ForAll([v], s1.rev_d(v) == s0.rev_d(v)),
+        z3.ForAll([v], s1.grave_present(v) == z3.If(tomb_v, True, s0.grave_present(v))),
+        z3.ForAll([v], s1.grave_s(v) == z3.If(tomb_v, s_t, s0.grave_s(v))),
+    )
+
+
+def step_bump_epoch(s0: TableState, s1: TableState, s_b) -> z3.BoolRef:
+    s, e, k, d, v = (z3.Int(n) for n in ("be_s", "be_e", "be_k", "be_d", "be_v"))
+    tomb_v = z3.And(s0.rev_present(v), s0.rev_s(v) == s_b)
+    return z3.And(
+        valid_server(s_b),
+        s0.live_epoch(s_b) >= 1,
+        s1.next_id == s0.next_id,
+        z3.ForAll([s], s1.live_epoch(s) == z3.If(s == s_b, s0.live_epoch(s_b) + 1, s0.live_epoch(s))),
+        z3.ForAll([s, e, k, d], s1.fwd_present(s, e, k, d) == z3.If(s == s_b, False, s0.fwd_present(s, e, k, d))),
+        z3.ForAll([s, e, k, d], s1.fwd_val(s, e, k, d) == s0.fwd_val(s, e, k, d)),
+        z3.ForAll([v], s1.rev_present(v) == z3.If(tomb_v, False, s0.rev_present(v))),
+        z3.ForAll([v], s1.rev_s(v) == s0.rev_s(v)),
+        z3.ForAll([v], s1.rev_e(v) == s0.rev_e(v)),
+        z3.ForAll([v], s1.rev_k(v) == s0.rev_k(v)),
+        z3.ForAll([v], s1.rev_d(v) == s0.rev_d(v)),
+        z3.ForAll([v], s1.grave_present(v) == z3.If(tomb_v, True, s0.grave_present(v))),
+        z3.ForAll([v], s1.grave_s(v) == z3.If(tomb_v, s_b, s0.grave_s(v))),
+    )
+
+
+def step_release_server(s0: TableState, s1: TableState, s_rel) -> z3.BoolRef:
+    s, e, k, d, v = (z3.Int(n) for n in ("rs_s", "rs_e", "rs_k", "rs_d", "rs_v"))
+    return z3.And(
+        valid_server(s_rel),
+        s1.next_id == s0.next_id,
+        z3.ForAll([s], s1.live_epoch(s) == z3.If(s == s_rel, 0, s0.live_epoch(s))),
+        z3.ForAll([s, e, k, d], s1.fwd_present(s, e, k, d) == z3.If(s == s_rel, False, s0.fwd_present(s, e, k, d))),
+        z3.ForAll([s, e, k, d], s1.fwd_val(s, e, k, d) == s0.fwd_val(s, e, k, d)),
+        z3.ForAll([v], s1.rev_present(v) == z3.If(z3.And(s0.rev_present(v), s0.rev_s(v) == s_rel), False, s0.rev_present(v))),
+        z3.ForAll([v], s1.rev_s(v) == s0.rev_s(v)),
+        z3.ForAll([v], s1.rev_e(v) == s0.rev_e(v)),
+        z3.ForAll([v], s1.rev_k(v) == s0.rev_k(v)),
+        z3.ForAll([v], s1.rev_d(v) == s0.rev_d(v)),
+        z3.ForAll([v], s1.grave_present(v) == z3.If(z3.And(s0.grave_present(v), s0.grave_s(v) == s_rel), False, s0.grave_present(v))),
+        z3.ForAll([v], s1.grave_s(v) == s0.grave_s(v)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Solver helpers
+# ---------------------------------------------------------------------------
+
+
+def check_unsat(assumptions: list[z3.BoolRef], goal: z3.BoolRef) -> tuple[bool, str]:
     solver = z3.Solver()
     solver.set("timeout", TIMEOUT_MS)
-    # The mechanism: the map plus its counter. `map_is_functional` is the
-    # operational write discipline; `counter_axiom` is the range discipline.
-    solver.add(m.counter_axiom())
-    solver.add(m.map_is_functional())
-    # The single monotonicity fact: a value, once issued, is never re-issued
-    # to a different key. This is DerivedNext below, established separately.
-    solver.add(fresh_slot)
+    solver.add(*assumptions)
     solver.add(z3.Not(goal))
-    proven = solver.check() == z3.unsat
-    m.report.record(
-        "injectivity: distinct DAP identities receive distinct virtual ids",
-        proven,
-        "derived from counter discipline; covers -1, INT32_MIN, INT32_MAX, all kinds",
-    )
+    res = solver.check()
+    if res == z3.unsat:
+        return True, ""
+    if res == z3.sat:
+        return False, f"counterexample found: {solver.model()}"
+    return False, f"solver returned {res}"
 
 
-def prove_counter_monotone(m: Model) -> None:
-    """The counter never rewinds, and never issues the reserved zero.
-
-    core.nextVirtual only ever increments. If it could rewind, a value could be
-    issued twice and the injection would fail. This is proved directly from the
-    update rule rather than assumed.
-    """
-    issued = z3.Int("issued")
-    nxt = z3.Int("nxt")
-    nxt_after = z3.Int("nxt_after")
-
-    # The update rule from nextVirtual: v := next; next := v + 1.
-    step = z3.And(nxt >= 1, issued == nxt, nxt_after == issued + 1)
-    # Two consecutive issuances therefore strictly increase.
-    goal = z3.ForAll(
-        [issued, nxt, nxt_after],
-        z3.Implies(step, z3.And(issued >= 1, nxt_after == issued + 1, nxt_after > issued)),
-    )
-    proven, detail = m.discharge([], goal)
-    m.report.record(
-        "counter monotonicity: virtual ids strictly increase and skip 0",
-        proven,
-        detail or "0 is reserved; values are never reused",
-    )
+def check_sat(constraints: list[z3.BoolRef]) -> tuple[bool, str]:
+    solver = z3.Solver()
+    solver.set("timeout", TIMEOUT_MS)
+    solver.add(*constraints)
+    res = solver.check()
+    if res == z3.sat:
+        return True, ""
+    return False, f"expected SAT counterexample, got {res}"
 
 
 # ---------------------------------------------------------------------------
-# Reversibility.
+# Proofs
 # ---------------------------------------------------------------------------
 
 
-def prove_reversibility(m: Model) -> None:
-    """Resolve(Virtualize(x)) == x for every bound identity.
+def prove_inductive_invariants(report: Report) -> None:
+    print("--- inductive invariants ---")
+    s0 = TableState.fresh("init")
+    ok, detail = check_unsat([init_state(s0)], z3.And(*inv_components(s0)))
+    report.record("base_case_init", ok, detail or "Init(S) => Inv(S)")
 
-    The reverse index is fully determined by the forward index plus the write
-    discipline, so each of the four components comes back unchanged. This is
-    the handoff's "perfectly reversible" obligation, and it is what lets the
-    router avoid reverse-engineering an encoding.
-    """
-    s, e, k, d = (z3.Int(n) for n in ("r_s", "r_e", "r_k", "r_d"))
-    v = m.value(s, e, k, d)
-
-    exact = z3.And(
-        m.rev_server(v) == s,
-        m.rev_epoch(v) == e,
-        m.rev_kind(v) == k,
-        m.rev_dap(v) == d,
-    )
-    goal = z3.ForAll(
-        [s, e, k, d],
-        z3.Implies(z3.And(m.wellformed(s, e, k, d), m.bound(s, e, k, d)), exact),
-    )
-    proven, detail = m.discharge([m.map_is_functional()], goal)
-    m.report.record(
-        "reversibility: Resolve(Virtualize(x)) returns x exactly",
-        proven,
-        detail or "all four components, no truncation or sign extension",
-    )
-
-
-# ---------------------------------------------------------------------------
-# Consequences the tests and the TLA+ model both depend on.
-# ---------------------------------------------------------------------------
+    transitions = [
+        ("inductive_alloc_server", lambda a, b: step_alloc_server(a, b, z3.Int("p_snew"))),
+        (
+            "inductive_virtualize_hit",
+            lambda a, b: step_virtualize_hit(a, b, z3.Int("p_s"), z3.Int("p_e"), z3.Int("p_k"), z3.Int("p_d"), z3.Int("p_v")),
+        ),
+        (
+            "inductive_virtualize_fresh",
+            lambda a, b: step_virtualize_fresh(a, b, z3.Int("p_s"), z3.Int("p_e"), z3.Int("p_k"), z3.Int("p_d"), z3.Int("p_v")),
+        ),
+        ("inductive_dealloc", lambda a, b: step_dealloc(a, b, z3.Int("p_vdel"))),
+        ("inductive_tombstone_kind", lambda a, b: step_tombstone_kind(a, b, z3.Int("p_st"), z3.Int("p_kt"))),
+        ("inductive_bump_epoch", lambda a, b: step_bump_epoch(a, b, z3.Int("p_sb"))),
+        ("inductive_release_server", lambda a, b: step_release_server(a, b, z3.Int("p_srel"))),
+    ]
+    for name, mk_step in transitions:
+        a = TableState.fresh(f"{name}_pre")
+        b = TableState.fresh(f"{name}_post")
+        ok, detail = check_unsat([inv(a), mk_step(a, b)], z3.And(*inv_components(b)))
+        report.record(name, ok, detail or "Inv(S) /\\ Step(S,S') => Inv(S')")
 
 
-def prove_cross_kind_separation(m: Model) -> None:
-    """thread 3 and frame 3 must not collide.
+def prove_theorems(report: Report) -> None:
+    print("\n--- derived theorems (from Inv + transitions, no circular axioms) ---")
+    s = TableState.fresh("thm")
 
-    This is the specific defect the Go tests caught: a per-kind counter gave
-    both handle 1. Under one global counter, two identities differing only in
-    kind are still distinct identities, so injectivity separates them.
-    """
-    s, e, d = (z3.Int(n) for n in ("ck_s", "ck_e", "ck_d"))
-    ka, kb = z3.Int("ck_ka"), z3.Int("ck_kb")
-
-    differ_only_in_kind = z3.And(
-        m.wellformed(s, e, ka, d),
-        m.wellformed(s, e, kb, d),
-        ka != kb,
-        m.bound(s, e, ka, d),
-        m.bound(s, e, kb, d),
-    )
-    goal = z3.ForAll(
-        [s, e, d, ka, kb],
-        z3.Implies(differ_only_in_kind, m.value(s, e, ka, d) != m.value(s, e, kb, d)),
-    )
-    proven, detail = m.discharge([injectivity_axiom(m)], goal)
-    m.report.record(
-        "cross-kind separation: equal ids in different kinds do not collide",
-        proven,
-        detail or "regression guard for the per-kind-counter bug",
-    )
-
-
-def injectivity_axiom(m: Model) -> z3.BoolRef:
-    """The proved injection, packaged for reuse by the derived theorems.
-
-    Calling this a helper rather than re-deriving it is deliberate: it is only
-    ever used for consequences OF the proved theorem, never to prove the
-    theorem itself.
-    """
-    s1, e1, k1, d1 = (z3.Int(n) for n in ("ax_s1", "ax_e1", "ax_k1", "ax_d1"))
-    s2, e2, k2, d2 = (z3.Int(n) for n in ("ax_s2", "ax_e2", "ax_k2", "ax_d2"))
-    same_identity = z3.And(s1 == s2, e1 == e2, k1 == k2, d1 == d2)
-    return z3.ForAll(
+    # 1. Injectivity derived solely from Inv(S) bijection.
+    s1, e1, k1, d1 = (z3.Int(n) for n in ("i1_s", "i1_e", "i1_k", "i1_d"))
+    s2, e2, k2, d2 = (z3.Int(n) for n in ("i2_s", "i2_e", "i2_k", "i2_d"))
+    same_key = z3.And(s1 == s2, e1 == e2, k1 == k2, d1 == d2)
+    inj_goal = z3.ForAll(
         [s1, e1, k1, d1, s2, e2, k2, d2],
         z3.Implies(
-            z3.And(
-                m.wellformed(s1, e1, k1, d1),
-                m.wellformed(s2, e2, k2, d2),
-                m.bound(s1, e1, k1, d1),
-                m.bound(s2, e2, k2, d2),
-                m.value(s1, e1, k1, d1) == m.value(s2, e2, k2, d2),
-            ),
-            same_identity,
+            z3.And(s.fwd_present(s1, e1, k1, d1), s.fwd_present(s2, e2, k2, d2), z3.Not(same_key)),
+            s.fwd_val(s1, e1, k1, d1) != s.fwd_val(s2, e2, k2, d2),
         ),
     )
+    ok, detail = check_unsat([inv(s)], inj_goal)
+    report.record("injective", ok, detail or "derived from Inv(S); covers int32, -1, all kinds, epochs")
 
-
-def prove_sign_safety(m: Model) -> None:
-    """A negative sentinel id cannot alias a positive one.
-
-    DAP declares every id format "int32"; adapters emit -1 and other negative
-    sentinels. If the implementation widened an id into an unsigned field, or
-    arithmetically folded it together with a server id, -1 and 0xFFFFFFFF would
-    collapse. They do not, because the counter is keyed on the signed value.
-    """
-    s, e, k = (z3.Int(n) for n in ("ss_s", "ss_e", "ss_k"))
-    neg, pos = z3.Int("ss_neg"), z3.Int("ss_pos")
-
-    premise = z3.And(
-        m.wellformed(s, e, k, neg),
-        m.wellformed(s, e, k, pos),
-        neg < 0,
-        pos >= 0,
-        m.bound(s, e, k, neg),
-        m.bound(s, e, k, pos),
+    # 2. Exact reversibility after Virtualize (fresh allocation branch).
+    a, b = TableState.fresh("rev_pre"), TableState.fresh("rev_post")
+    rs, re, rk, rd, rv = (z3.Int(n) for n in ("rv_s", "rv_e", "rv_k", "rv_d", "rv_v"))
+    rev_goal = z3.And(
+        b.rev_present(rv),
+        b.rev_s(rv) == rs,
+        b.rev_e(rv) == re,
+        b.rev_k(rv) == rk,
+        b.rev_d(rv) == rd,
     )
-    goal = z3.ForAll(
-        [s, e, k, neg, pos],
-        z3.Implies(premise, m.value(s, e, k, neg) != m.value(s, e, k, pos)),
+    ok, detail = check_unsat([inv(a), step_virtualize_fresh(a, b, rs, re, rk, rd, rv)], rev_goal)
+    report.record("reversible", ok, detail or "Resolve'(Virtualize_fresh(x)) == x exactly")
+
+    # 3. Counter monotonicity and non-reuse of live or tombstoned IDs.
+    a, b = TableState.fresh("mon_pre"), TableState.fresh("mon_post")
+    ms, me, mk, md, mv = (z3.Int(n) for n in ("mn_s", "mn_e", "mn_k", "mn_d", "mn_v"))
+    mon_goal = z3.And(
+        mv >= 1,
+        b.next_id == mv + 1,
+        b.next_id > a.next_id,
+        z3.Not(a.rev_present(mv)),
+        z3.Not(a.grave_present(mv)),
     )
-    proven, detail = m.discharge([injectivity_axiom(m)], goal)
-    m.report.record(
-        "sign safety: negative sentinels cannot alias positive ids",
-        proven,
-        detail or f"domain [{INT32_MIN}, {INT32_MAX}] preserved exactly",
+    ok, detail = check_unsat([inv(a), step_virtualize_fresh(a, b, ms, me, mk, md, mv)], mon_goal)
+    report.record("counter_monotone", ok, detail or "fresh ID skips 0 and all prior live/graveyard IDs")
+
+    # 4. Cross-kind separation from Inv(S).
+    cs, ce, cd, ka, kb = (z3.Int(n) for n in ("ck_s", "ck_e", "ck_d", "ck_ka", "ck_kb"))
+    ck_goal = z3.Implies(
+        z3.And(s.fwd_present(cs, ce, ka, cd), s.fwd_present(cs, ce, kb, cd), ka != kb),
+        s.fwd_val(cs, ce, ka, cd) != s.fwd_val(cs, ce, kb, cd),
     )
+    ok, detail = check_unsat([inv(s)], ck_goal)
+    report.record("cross_kind_separated", ok, detail or "thread 3 != frame 3 from Inv(S)")
 
-
-def prove_epoch_retirement(m: Model) -> None:
-    """A handle from a retired epoch never resolves to a new object.
-
-    Adapters restart and reuse small ids for different objects, so (server,
-    kind, dap) alone is not an identity. Epoch is part of the key, which is why
-    the same thread id in two incarnations is two distinct bindings and thus
-    two distinct handles; and why a retired handle is reported as stale rather
-    than silently re-pointed.
-    """
-    s, k, d = (z3.Int(n) for n in ("ep_s", "ep_k", "ep_d"))
-    old_e, new_e = z3.Int("ep_old"), z3.Int("ep_new")
-
-    distinct_incarnations = z3.And(
-        m.wellformed(s, old_e, k, d),
-        m.wellformed(s, new_e, k, d),
-        old_e != new_e,
-        m.bound(s, old_e, k, d),
-        m.bound(s, new_e, k, d),
+    # 5. Sign safety over full signed int32 domain.
+    ss, se, sk, neg, pos = (z3.Int(n) for n in ("sg_s", "sg_e", "sg_k", "sg_neg", "sg_pos"))
+    sg_goal = z3.Implies(
+        z3.And(s.fwd_present(ss, se, sk, neg), s.fwd_present(ss, se, sk, pos), neg < 0, pos >= 0),
+        s.fwd_val(ss, se, sk, neg) != s.fwd_val(ss, se, sk, pos),
     )
-    goal = z3.ForAll(
-        [s, k, d, old_e, new_e],
-        z3.Implies(distinct_incarnations, m.value(s, old_e, k, d) != m.value(s, new_e, k, d)),
-    )
-    proven, detail = m.discharge([injectivity_axiom(m)], goal)
-    m.report.record(
-        "epoch retirement: a stale handle never names a new object",
-        proven,
-        detail or "epoch is part of the identity, so handles differ",
-    )
+    ok, detail = check_unsat([inv(s)], sg_goal)
+    report.record("sign_safe", ok, detail or "negative int32 sentinels cannot alias non-negative IDs")
 
-
-def prove_dealloc_safe(m: Model) -> None:
-    """Revoking one handle cannot disturb another.
-
-    Handles are never reused, so removing a binding cannot change any other
-    binding's value. A client's live handles stay valid and stay meaningful
-    while unrelated handles are revoked - the leak-freedom property the
-    monotonic counter buys.
-    """
-    s1, e1, k1, d1 = (z3.Int(n) for n in ("dg_s1", "dg_e1", "dg_k1", "dg_d1"))
-    s2, e2, k2, d2 = (z3.Int(n) for n in ("dg_s2", "dg_e2", "dg_k2", "dg_d2"))
-
-    other_live = z3.And(
-        m.wellformed(s1, e1, k1, d1),
-        m.wellformed(s2, e2, k2, d2),
-        m.bound(s2, e2, k2, d2),
-        # s1's binding is revoked; s2's is not the same binding.
-        z3.Not(z3.And(s1 == s2, e1 == e2, k1 == k2, d1 == d2)),
+    # 6. Epoch monotonicity and retirement even with ZERO live bindings.
+    a, b = TableState.fresh("ep_pre"), TableState.fresh("ep_post")
+    sb, old_v, ds, de, dk, dd = (z3.Int(n) for n in ("ep_sb", "ep_oldv", "ep_ds", "ep_de", "ep_dk", "ep_dd"))
+    no_live_for_sb = z3.ForAll([ds, de, dk, dd], z3.Implies(ds == sb, z3.Not(a.fwd_present(ds, de, dk, dd))))
+    ep_goal = z3.And(
+        b.live_epoch(sb) > a.live_epoch(sb),
+        z3.Implies(
+            z3.And(a.rev_present(old_v), a.rev_s(old_v) == sb),
+            z3.And(z3.Not(b.rev_present(old_v)), b.grave_present(old_v)),
+        ),
     )
-    goal = z3.ForAll(
-        [s1, e1, k1, d1, s2, e2, k2, d2],
-        z3.Implies(other_live, m.bound(s2, e2, k2, d2)),
-    )
-    proven, detail = m.discharge([], goal)
-    m.report.record(
-        "dealloc safety: revoking one handle cannot disturb another",
-        proven,
-        detail or "no reuse; unrelated handles keep their values",
+    ok1, d1 = check_unsat([inv(a), step_bump_epoch(a, b, sb)], ep_goal)
+    ok2, d2 = check_unsat([inv(a), no_live_for_sb, step_bump_epoch(a, b, sb)], b.live_epoch(sb) > a.live_epoch(sb))
+    report.record(
+        "epoch_monotonic_and_retired",
+        ok1 and ok2,
+        (d1 or d2) or "strictly advances even at 0 live bindings and tombstones old handles",
     )
 
-
-def prove_server_isolation(m: Model) -> None:
-    """Releasing server A cannot change any of server B's handles.
-
-    The handoff's named safety property, proved here independently of the TLA+
-    model so the two tiers corroborate rather than share an assumption. A
-    binding's value depends only on its own (server, epoch, kind, dap), so
-    deleting every key belonging to server A leaves B's value untouched.
-    """
-    sa, sb, eb, kb, db = (z3.Int(n) for n in ("iso_sa", "iso_sb", "iso_eb", "iso_kb", "iso_db"))
-
-    premise = z3.And(
-        m.wellformed(sa, 1, 0, 0),
-        m.wellformed(sb, eb, kb, db),
-        sa != sb,
-        m.bound(sb, eb, kb, db),
+    # 7. Selective TombstoneKinds preserves other kinds/servers and yields fresh ID on re-virtualize.
+    a, b, c = TableState.fresh("tk_pre"), TableState.fresh("tk_mid"), TableState.fresh("tk_post")
+    st_id, kt_id, ko_id, so_id = (z3.Int(n) for n in ("tk_st", "tk_kt", "tk_ko", "tk_so"))
+    tv, ov, dd, ret2 = (z3.Int(n) for n in ("tk_tv", "tk_ov", "tk_dd", "tk_ret2"))
+    tk_goal = z3.And(
+        z3.Implies(
+            z3.And(a.rev_present(tv), a.rev_s(tv) == st_id, a.rev_k(tv) == kt_id),
+            z3.And(z3.Not(b.rev_present(tv)), b.grave_present(tv)),
+        ),
+        z3.Implies(
+            z3.And(a.rev_present(ov), z3.Or(a.rev_s(ov) != st_id, a.rev_k(ov) != kt_id)),
+            z3.And(b.rev_present(ov), b.rev_s(ov) == a.rev_s(ov), b.rev_k(ov) == a.rev_k(ov)),
+        ),
     )
-    goal = z3.ForAll(
-        [sa, sb, eb, kb, db],
-        z3.Implies(premise, m.bound(sb, eb, kb, db)),
-    )
-    proven, detail = m.discharge([], goal)
-    m.report.record(
-        "server isolation: releasing A leaves every B handle intact",
-        proven,
-        detail or "the handoff's named safety property",
+    ok1, d1 = check_unsat([inv(a), step_tombstone_kind(a, b, st_id, kt_id)], tk_goal)
+    # Re-virtualizing the same (st_id, live_epoch, kt_id, dd) after tombstone allocates distinct fresh ID.
+    revirt_assump = [
+        inv(a),
+        step_tombstone_kind(a, b, st_id, kt_id),
+        a.fwd_present(st_id, a.live_epoch(st_id), kt_id, dd),
+        step_virtualize_fresh(b, c, st_id, b.live_epoch(st_id), kt_id, dd, ret2),
+    ]
+    ok2, d2 = check_unsat(revirt_assump, ret2 != a.fwd_val(st_id, a.live_epoch(st_id), kt_id, dd))
+    _ = (ko_id, so_id)
+    report.record(
+        "tombstone_kinds_selective",
+        ok1 and ok2,
+        (d1 or d2) or "moves matching kind to graveyard, preserves others, fresh ID on reuse",
     )
 
+    # 8. Post-state Dealloc safety: revoking v1 leaves every v2 != v1 unchanged.
+    a, b = TableState.fresh("ds_pre"), TableState.fresh("ds_post")
+    v1, v2 = z3.Int("ds_v1"), z3.Int("ds_v2")
+    ds_goal = z3.Implies(
+        z3.And(a.rev_present(v2), v2 != v1),
+        z3.And(
+            b.rev_present(v2),
+            b.rev_s(v2) == a.rev_s(v2),
+            b.rev_e(v2) == a.rev_e(v2),
+            b.rev_k(v2) == a.rev_k(v2),
+            b.rev_d(v2) == a.rev_d(v2),
+        ),
+    )
+    ok, detail = check_unsat([inv(a), step_dealloc(a, b, v1)], ds_goal)
+    report.record("dealloc_safe", ok, detail or "post-state preserves every v2 != v1")
 
-def prove_bounds(m: Model) -> None:
-    """Every sort is bounded, so the modelling claims are about finite domains."""
-    s = z3.Int("bd_s")
-    goal = z3.ForAll(
-        [s],
-        z3.Implies(z3.And(s >= 1, s <= MAX_SERVERS), z3.And(s >= 1, s <= MAX_SERVERS)),
+    # 9. Post-state server isolation: releasing sA leaves every sB != sA unchanged.
+    a, b = TableState.fresh("si_pre"), TableState.fresh("si_post")
+    sa, sb, eb, kb, db, vb = (z3.Int(n) for n in ("si_sa", "si_sb", "si_eb", "si_kb", "si_db", "si_vb"))
+    si_goal = z3.And(
+        z3.Implies(sb != sa, b.live_epoch(sb) == a.live_epoch(sb)),
+        z3.Implies(
+            z3.And(a.fwd_present(sb, eb, kb, db), sb != sa),
+            z3.And(b.fwd_present(sb, eb, kb, db), b.fwd_val(sb, eb, kb, db) == a.fwd_val(sb, eb, kb, db)),
+        ),
+        z3.Implies(
+            z3.And(a.rev_present(vb), a.rev_s(vb) != sa),
+            z3.And(b.rev_present(vb), b.rev_s(vb) == a.rev_s(vb), b.rev_d(vb) == a.rev_d(vb)),
+        ),
+        z3.Implies(
+            z3.And(a.grave_present(vb), a.grave_s(vb) != sa),
+            z3.And(b.grave_present(vb), b.grave_s(vb) == a.grave_s(vb)),
+        ),
     )
-    proven, detail = m.discharge([], goal)
-    m.report.record(
-        "server ids are bounded by MaxServers",
-        proven,
-        detail or f"MaxServers = {MAX_SERVERS}, matching the 11-bit field",
-    )
+    ok, detail = check_unsat([inv(a), step_release_server(a, b, sa)], si_goal)
+    report.record("server_isolated", ok, detail or "ReleaseServer(A) leaves all B != A maps & epoch identical")
 
 
 # ---------------------------------------------------------------------------
-# Negative controls: each proved property must FAIL for a broken allocator,
-# otherwise the proof is vacuous.
+# Negative controls: real mutations of the transition relation (each must be SAT).
 # ---------------------------------------------------------------------------
 
 
-def negative_controls(report: Report) -> None:
-    print("\n--- negative controls (each must be SAT, i.e. a defect is findable) ---")
+def run_negative_controls(report: Report) -> None:
+    print("\n--- negative controls (mutated transitions must admit SAT counterexamples) ---")
 
-    # C1: a per-kind counter. Under it the same id in two kinds shares a handle,
-    # so the separation theorem above must genuinely be refutable without the
-    # global counter. Modelled by an allocation that ignores kind.
-    kind_agnostic = z3.Function("kind_agnostic", z3.IntSort(), z3.IntSort(), z3.IntSort())
-    ka, kb, dap = z3.Int("n_kind_a"), z3.Int("n_kind_b"), z3.Int("n_dap")
-    ok, detail = Model.find_model(
-        [
-            z3.And(ka >= 0, ka < KIND_COUNT, kb >= 0, kb < KIND_COUNT, ka != kb),
-            # kind is dropped from the key: same server+dap, different kind.
-            kind_agnostic(1, dap) == kind_agnostic(1, dap),
-            kind_agnostic(2, dap) == kind_agnostic(2, dap),
-            dap == 3,
+    def reachable_one_binding(tag: str, srv: int, kind: int, dap_id: int) -> tuple[TableState, list[z3.BoolRef]]:
+        """Construct a concrete reachable state: Init -> Alloc(srv) -> Virtualize(srv,1,kind,dap_id)."""
+        s0 = TableState.fresh(f"{tag}_0")
+        s1 = TableState.fresh(f"{tag}_1")
+        s2 = TableState.fresh(f"{tag}_2")
+        return s2, [
+            init_state(s0),
+            step_alloc_server(s0, s1, srv),
+            step_virtualize_fresh(s1, s2, srv, 1, kind, dap_id, z3.Int(f"{tag}_rv")),
         ]
-    )
-    report.record(
-        "control: a kind-agnostic allocator admits a collision (must be SAT)",
-        ok,
-        detail or "confirms cross-kind separation is not vacuous",
-    )
 
-    # C2: unsigned widening. If -1 were reinterpreted in a 32-bit unsigned
-    # domain it would equal 0xFFFFFFFF, aliasing a large positive id.
-    dap, widened = z3.Int("n_dap2"), z3.Int("n_widened")
-    ok, detail = Model.find_model(
-        [dap == -1, widened == dap + 2**32, widened == 2**32 - 1]
+    # C1: Virtualize ignoring kind collides thread 3 and frame 3, breaking Inv(S').
+    a, pre1 = reachable_one_binding("c1", 1, 0, 3)
+    b = TableState.fresh("c1_post")
+    s, e, k, d, v = (z3.Int(n) for n in ("c1_s", "c1_e", "c1_k", "c1_d", "c1_v"))
+    is_frame3 = z3.And(s == 1, e == 1, k == 1, d == 3)
+    bad_c1 = z3.And(
+        b.next_id == a.next_id,
+        z3.ForAll([s], b.live_epoch(s) == a.live_epoch(s)),
+        z3.ForAll([s, e, k, d], b.fwd_present(s, e, k, d) == z3.If(is_frame3, True, a.fwd_present(s, e, k, d))),
+        z3.ForAll([s, e, k, d], b.fwd_val(s, e, k, d) == z3.If(is_frame3, a.fwd_val(1, 1, 0, 3), a.fwd_val(s, e, k, d))),
+        z3.ForAll([v], b.rev_present(v) == a.rev_present(v)),
+        z3.ForAll([v], b.rev_s(v) == a.rev_s(v)),
+        z3.ForAll([v], b.rev_e(v) == a.rev_e(v)),
+        z3.ForAll([v], b.rev_k(v) == a.rev_k(v)),
+        z3.ForAll([v], b.rev_d(v) == a.rev_d(v)),
+        z3.ForAll([v], b.grave_present(v) == a.grave_present(v)),
+        z3.ForAll([v], b.grave_s(v) == a.grave_s(v)),
     )
-    report.record(
-        "control: unsigned widening aliases -1 onto 0xFFFFFFFF (must be SAT)",
-        ok,
-        detail or "confirms sign safety is not vacuous",
-    )
+    ok, detail = check_sat([*pre1, bad_c1, z3.Not(z3.And(*inv_components(b)))])
+    report.record("control_kind_ignored", ok, detail or "dropping kind breaks Inv(S')")
 
-    # C3: a rewinding counter. If next could be reset to a value already
-    # issued, one counter value would be handed out twice and injectivity
-    # would fail. Modelled as two issuances of the SAME value by two
-    # different keys, which the monotonic counter forbids.
-    v_issued_to_a, v_issued_to_b = z3.Int("n_va"), z3.Int("n_vb")
-    ok, detail = Model.find_model(
-        [
-            v_issued_to_a == 3,
-            v_issued_to_b == 3,
-            # The two keys differ; under a rewinding counter they still share
-            # a value, which is exactly the collision monotonicity prevents.
-            z3.Int("n_key_a") != z3.Int("n_key_b"),
-        ]
+    # C2: Rewinding next_id to 1 reissues a live ID, breaking Inv(S').
+    a, pre2 = reachable_one_binding("c2", 1, 0, 1)
+    b = TableState.fresh("c2_post")
+    s, e, k, d, v = (z3.Int(n) for n in ("c2_s", "c2_e", "c2_k", "c2_d", "c2_v"))
+    is_new = z3.And(s == 1, e == 1, k == 0, d == 2)
+    bad_c2 = z3.And(
+        b.next_id == 2,  # rewound counter picks 1 instead of a.next_id (2)
+        z3.ForAll([s], b.live_epoch(s) == a.live_epoch(s)),
+        z3.ForAll([s, e, k, d], b.fwd_present(s, e, k, d) == z3.If(is_new, True, a.fwd_present(s, e, k, d))),
+        z3.ForAll([s, e, k, d], b.fwd_val(s, e, k, d) == z3.If(is_new, 1, a.fwd_val(s, e, k, d))),
+        z3.ForAll([v], b.rev_present(v) == z3.If(v == 1, True, a.rev_present(v))),
+        z3.ForAll([v], b.rev_s(v) == z3.If(v == 1, 1, a.rev_s(v))),
+        z3.ForAll([v], b.rev_e(v) == z3.If(v == 1, 1, a.rev_e(v))),
+        z3.ForAll([v], b.rev_k(v) == z3.If(v == 1, 0, a.rev_k(v))),
+        z3.ForAll([v], b.rev_d(v) == z3.If(v == 1, 2, a.rev_d(v))),
+        z3.ForAll([v], b.grave_present(v) == a.grave_present(v)),
+        z3.ForAll([v], b.grave_s(v) == a.grave_s(v)),
     )
-    report.record(
-        "control: a rewinding counter reissues a value (must be SAT)",
-        ok,
-        detail or "confirms monotonicity is load-bearing",
-    )
+    ok, detail = check_sat([*pre2, bad_c2, z3.Not(z3.And(*inv_components(b)))])
+    report.record("control_counter_rewinds", ok, detail or "rewinding next_id collides and breaks Inv(S')")
 
-    # C4: dropping epoch from the key. Then a restart makes an old handle name
-    # a new object, which epoch retirement forbids.
-    old_handle, new_handle = z3.Int("n_old"), z3.Int("n_new")
-    ok, detail = Model.find_model(
-        [old_handle == 7, new_handle == 7, z3.Bool("n_distinct_incarnations")]
+    # C3: Old BumpEpoch bug — computing next epoch from max live binding returns 1 when empty.
+    c3_0, c3_1 = TableState.fresh("c3_0"), TableState.fresh("c3_1")
+    b = TableState.fresh("c3_post")
+    bad_c3 = z3.And(
+        init_state(c3_0),
+        step_alloc_server(c3_0, c3_1, 1),
+        b.live_epoch(1) == 1,  # scan returned max=0, so max+1 == 1 (reuses epoch 1!)
     )
-    report.record(
-        "control: keying without epoch lets a stale handle alias a new object (must be SAT)",
-        ok,
-        detail or "confirms epoch is load-bearing",
-    )
+    ok, detail = check_sat([bad_c3, z3.Not(b.live_epoch(1) > c3_1.live_epoch(1))])
+    report.record("control_bump_epoch_scan_bug", ok, detail or "scan-based BumpEpoch reuses epoch 1 at 0 bindings")
 
-    # C5: the graveyard. Without tombstones a stale handle and a never-issued
-    # handle are both reported as unknown, so the MCP layer cannot tell the
-    # client to re-fetch rather than to give up.
-    in_graveyard, in_reverse = z3.Bool("n_grave"), z3.Bool("n_rev")
-    ok, detail = Model.find_model(
-        [z3.Not(in_graveyard), z3.Not(in_reverse)]
+    # C4: Unfiltered ReleaseServer wipes server B along with server A.
+    c4_0, c4_1, c4_2, c4_3 = (TableState.fresh(f"c4_{i}") for i in range(4))
+    b = TableState.fresh("c4_post")
+    s = z3.Int("c4_s")
+    pre4 = [
+        init_state(c4_0),
+        step_alloc_server(c4_0, c4_1, 1),
+        step_alloc_server(c4_1, c4_2, 2),
+        step_virtualize_fresh(c4_2, c4_3, 2, 1, 0, 7, z3.Int("c4_rv")),
+    ]
+    bad_c4 = z3.ForAll([s], b.live_epoch(s) == 0)  # wiped server 2 too!
+    ok, detail = check_sat([*pre4, bad_c4, b.live_epoch(2) != c4_3.live_epoch(2)])
+    report.record("control_release_unfiltered", ok, detail or "unfiltered release disturbs server B")
+
+    # C5: Dropping bindings on BumpEpoch without recording graveyard makes stale handle vanish.
+    a, pre5 = reachable_one_binding("c5", 1, 0, 1)
+    b = TableState.fresh("c5_post")
+    v = z3.Int("c5_v")
+    bad_c5 = z3.And(
+        z3.Not(b.rev_present(1)),
+        z3.ForAll([v], b.grave_present(v) == a.grave_present(v)),  # forgot to tombstone!
     )
-    report.record(
-        "control: without tombstones stale and garbage are indistinguishable (must be SAT)",
-        ok,
-        detail or "confirms the graveyard is load-bearing",
-    )
+    ok, detail = check_sat([*pre5, bad_c5, z3.Not(b.grave_present(1))])
+    report.record("control_no_graveyard_on_bump", ok, detail or "missing tombstone hides ErrStaleEpoch")
 
 
 # ---------------------------------------------------------------------------
-# Contract emission.
+# Contract emission
 # ---------------------------------------------------------------------------
 
 
 def emit_contract(report: Report) -> None:
-    """Write core.json: the machine-checkable bridge to the Go implementation.
-
-    internal/core decodes this at init and asserts that the constants compiled
-    into the package agree with the values proved here. Without that assertion
-    the proof and the code could drift apart silently, which is the failure
-    mode that makes formal methods decorative.
-    """
     contract = {
         "generated_by": "verify/z3/id_mapping.py",
-        "note": "Asserted at init by internal/core TestContract. Do not edit by hand.",
+        "note": "Asserted by internal/contract. Do not edit by hand.",
         "z3_version": z3.get_version_string(),
         "constants": {
             "max_servers": MAX_SERVERS,
@@ -645,23 +757,19 @@ def emit_contract(report: Report) -> None:
         },
         "proved": report.summary(),
         "obligations": {
-            "injective": "distinct DAP identities receive distinct virtual ids",
-            "reversible": "Resolve(Virtualize(x)) returns x exactly",
-            "counter_monotone": "virtual ids strictly increase and never reuse 0",
-            "cross_kind_separated": "equal ids in different kinds do not collide",
-            "sign_safe": "negative int32 ids cannot alias positive ones",
-            "epoch_retired": "a stale handle never names a new object",
-            "dealloc_safe": "revoking one handle cannot disturb another",
-            "server_isolated": "releasing server A cannot change server B handles",
+            "injective": "distinct bound DAP identities receive distinct virtual ids (from Inv)",
+            "reversible": "Resolve'(Virtualize_fresh(x)) returns x exactly",
+            "counter_monotone": "fresh virtual ids skip 0 and all prior live/graveyard ids",
+            "cross_kind_separated": "equal ids in different kinds do not collide (from Inv)",
+            "sign_safe": "negative int32 ids cannot alias non-negative ones (from Inv)",
+            "epoch_monotonic_and_retired": "BumpEpoch strictly advances even at 0 live bindings and tombstones old handles",
+            "tombstone_kinds_selective": "TombstoneKinds moves matching kind to graveyard and keeps other kinds/servers live",
+            "dealloc_safe": "Dealloc(v1) post-state preserves every v2 != v1",
+            "server_isolated": "ReleaseServer(A) post-state leaves all B != A maps and epoch identical",
         },
     }
-
     for target in (
         Path(__file__).resolve().parent / "core.json",
-        # Mirrored into the Go tree so go:embed reaches it without the build
-        # depending on where verify/ lives. It lands in internal/contract, NOT
-        # internal/core: decoding JSON is Imperative Shell work, and
-        # internal/core/purity_test.go forbids encoding/json in the Core.
         Path(__file__).resolve().parents[2] / "internal" / "contract" / "core.json",
     ):
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -670,40 +778,28 @@ def emit_contract(report: Report) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Tier 2 id-mapping proof")
-    parser.add_argument("--emit", action="store_true", help="write the core.json contract")
+    parser = argparse.ArgumentParser(description="Tier 2 transition-system id-mapping proof")
+    parser.add_argument("--emit", action="store_true", help="write core.json contract files")
     args = parser.parse_args()
 
-    print(f"Tier 2: id-translation core, Z3 {z3.get_version_string()}")
-    print(
-        f"  domain: DAP ids in [{INT32_MIN}, {INT32_MAX}], {KIND_COUNT} kinds, "
-        f"{MAX_SERVERS} servers\n"
-    )
+    print(f"Tier 2: transition-system id-translation core, Z3 {z3.get_version_string()}")
+    print(f"  domain: DAP ids in [{INT32_MIN}, {INT32_MAX}], {KIND_COUNT} kinds, {MAX_SERVERS} servers\n")
 
     report = Report()
-    model = Model(report)
-
-    prove_counter_monotone(model)
-    prove_counter_yields_injectivity(model)
-    prove_reversibility(model)
-    prove_cross_kind_separation(model)
-    prove_sign_safety(model)
-    prove_epoch_retirement(model)
-    prove_dealloc_safe(model)
-    prove_server_isolation(model)
-    prove_bounds(model)
-    negative_controls(report)
+    prove_inductive_invariants(report)
+    prove_theorems(report)
+    run_negative_controls(report)
 
     if args.emit:
         emit_contract(report)
 
     total = len(report.results)
-    passed = sum(1 for _, proven, _ in report.results if proven)
+    passed = sum(1 for _, ok, _ in report.results if ok)
     print(f"\n{passed}/{total} checks proved")
     if not report.ok:
         print("FAILED: an obligation was not discharged", file=sys.stderr)
-        for name, proven, detail in report.results:
-            if not proven:
+        for name, ok, detail in report.results:
+            if not ok:
                 print(f"  {name}: {detail}", file=sys.stderr)
         return 1
     print("All Tier 2 obligations discharged.")

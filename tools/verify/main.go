@@ -1,6 +1,5 @@
-// Command verify runs every formal-verification check the project has, and is
-// the single entry point for deciding whether the repository is in a good
-// state.
+// Command verify runs every verification check the project has, and is the
+// single entry point for deciding whether the repository is in a good state.
 //
 // It is the successor to the shell script that occupied the repository root.
 // The script worked, but three things about it made maintenance harder than it
@@ -74,6 +73,8 @@ type Check struct {
 	Argv []string
 	// Env entries are appended to the inherited environment.
 	Env []string
+	// CleanupDirs are removed after the check exits (e.g. Apalache temp out-dir).
+	CleanupDirs []string
 	// Expect is what a pass looks like.
 	Expect Expectation
 }
@@ -137,7 +138,7 @@ func violatedTLC(invariant string) Expectation {
 
 // checks builds the table. It is a function rather than a variable so that the
 // jar path and root are resolved at call time.
-func checks(_, jar string) []Check {
+func checks(root, jar string) []Check {
 	// Tier 0: the Go tree builds and its tests pass.
 	tier0 := []Check{
 		{
@@ -176,6 +177,37 @@ func checks(_, jar string) []Check {
 	// Tier 1: the lifecycle and boundary models.
 	lifecycle := "spec/lifecycle"
 	boundary := "spec/boundary"
+	apalacheBin := filepath.Join(root, "bin", "apalache", "bin", "apalache-mc")
+	apalacheCheck := Check{
+		Tier: 1,
+		Name: "lifecycle-apalache",
+		Desc: "lifecycle model checks clean symbolically in Apalache at MaxRequests=2 (length 6)",
+		Dir:  lifecycle,
+		Env:  []string{"JDK_JAVA_OPTIONS=-Djava.util.prefs.userRoot=" + filepath.Join(os.Getenv("HOME"), ".config/java")},
+		Expect: Expectation{
+			Contains: "The outcome is: NoError",
+			Detail:   regexp.MustCompile(`(Checker reports no error up to computation length [0-9]+)`),
+		},
+	}
+	if _, err := os.Stat(apalacheBin); err != nil {
+		apalacheCheck.Skip = fmt.Sprintf("%s is missing (see CONTRIBUTING.md)", apalacheBin)
+	} else {
+		outDir, mkErr := os.MkdirTemp("", "apalache-lifecycle-*")
+		if mkErr != nil {
+			apalacheCheck.Skip = fmt.Sprintf("could not create temp out-dir: %v", mkErr)
+		} else {
+			apalacheCheck.Argv = []string{
+				apalacheBin, "check",
+				"--cinit=CInit",
+				"--inv=SafetyInvariants",
+				"--length=6",
+				"--no-deadlock",
+				"--out-dir=" + outDir,
+				"DapLifecycleApalache.tla",
+			}
+			apalacheCheck.CleanupDirs = []string{outDir}
+		}
+	}
 	tier1 := []Check{
 		func() Check {
 			c := tlc(jar, lifecycle, "DapLifecycle.cfg", "DapLifecycle.tla", cleanTLC())
@@ -183,6 +215,13 @@ func checks(_, jar string) []Check {
 			c.Desc = "lifecycle model checks clean under the full invariant set and OutboxDrains liveness"
 			return c
 		}(),
+		func() Check {
+			c := tlc(jar, lifecycle, "DapLifecycleOrphanControl.cfg", "DapLifecycleOrphanControl.tla", violatedTLC("NoOrphanResponses"))
+			c.Name = "lifecycle-orphan-control"
+			c.Desc = "unissued orphan injection violates NoOrphanResponses (lifecycle non-vacuity control)"
+			return c
+		}(),
+		apalacheCheck,
 		func() Check {
 			c := tlc(jar, boundary, "BoundaryCustody.cfg", "BoundaryCustody.tla", cleanTLC())
 			c.Name = "custody-clean"
@@ -207,6 +246,12 @@ func checks(_, jar string) []Check {
 			c.Desc = "the stated fix makes the defect unreachable"
 			return c
 		}(),
+		func() Check {
+			c := tlc(jar, boundary, "BoundaryCustodyConcurrent.cfg", "BoundaryCustodyConcurrent.tla", cleanTLC())
+			c.Name = "custody-concurrent-holds"
+			c.Desc = "concurrent pending[seq] waiter custody holds with interleaved cancellations"
+			return c
+		}(),
 	}
 
 	all := make([]Check, 0, len(tier0)+len(tier1)+len(tier2))
@@ -227,6 +272,11 @@ type outcome struct {
 
 // run executes one check and decides whether it passed.
 func run(root string, c Check) outcome {
+	defer func() {
+		for _, d := range c.CleanupDirs {
+			_ = os.RemoveAll(d)
+		}
+	}()
 	if c.Skip != "" {
 		return outcome{check: c, status: "SKIP", detail: c.Skip}
 	}

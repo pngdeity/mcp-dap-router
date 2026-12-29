@@ -3,10 +3,13 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,6 +157,76 @@ func TestDaemonRoundTripOverUnixSocket(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("daemon did not shut down cleanly")
+	}
+}
+
+func TestListenDoesNotClobberLiveDaemon(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "live.sock")
+	srv1 := New(workflow.New(router.New(), fakeWorkflowFactory()), sock)
+	if err := srv1.Listen(); err != nil {
+		t.Fatalf("srv1.Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv1.Serve(ctx) }()
+
+	srv2 := New(workflow.New(router.New(), fakeWorkflowFactory()), sock)
+	if err := srv2.Listen(); !errors.Is(err, ErrAlreadyListening) {
+		t.Fatalf("srv2.Listen = %v, want ErrAlreadyListening", err)
+	}
+
+	// srv1 must remain healthy and reachable.
+	if err := Call(ctx, sock, "ping", nil, nil); err != nil {
+		t.Fatalf("srv1 ping failed after second Listen attempt: %v", err)
+	}
+	_ = Call(ctx, sock, "shutdown", nil, nil)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("srv1 did not shut down cleanly")
+	}
+}
+
+func TestEnsureRunningConcurrentStampede(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "stampede.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Build a tiny helper command via mcp-dap-router binary? Use `go` isn't needed:
+	// spawn this test's own binary? Simpler: pre-build dapctl into TempDir once.
+	bin := filepath.Join(t.TempDir(), "dapctl")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../../cmd/dapctl").CombinedOutput(); err != nil {
+		t.Fatalf("build dapctl: %v\n%s", err, out)
+	}
+	var spawns atomic.Int32
+	spawnFn := func(s string) (*exec.Cmd, error) {
+		spawns.Add(1)
+		return exec.CommandContext(context.Background(), bin, "daemon", "--socket", s), nil
+	}
+
+	const goroutines = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- EnsureRunning(ctx, sock, spawnFn)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent EnsureRunning error: %v", err)
+		}
+	}
+	if got := spawns.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 daemon spawn under lock, got %d", got)
+	}
+	if err := Call(ctx, sock, "shutdown", nil, nil); err != nil {
+		t.Fatalf("shutdown: %v", err)
 	}
 }
 

@@ -34,9 +34,9 @@ looks like:
   8 passed, 0 failed, 1 skipped
 ```
 
-`SKIP` means the check was not run and is not counted as a pass — currently the
-lifecycle model, which is registered as deferred with its reason shown inline
-rather than omitted from the table or left failing on every run.
+`SKIP` means the check was not run and is not counted as a pass. All 12 checks
+currently run and pass with 0 skips when `bin/tla2tools.jar`, `bin/apalache/`,
+and `uv` are present.
 
 ## Running the tiers individually
 
@@ -104,19 +104,21 @@ domain, and the circularity check that shaped it.
 
 ## The negative-control discipline
 
-A formal proof is only worth the counterexample it would have found. Every
-invariant in this project is therefore paired with a control that asserts the
-*negation* of the property against a deliberately broken model, and requires
+A proof or model check is only worth the counterexample it would have found.
+Every invariant in this project is therefore paired with a control that asserts
+the *negation* of the property against a deliberately broken model, and requires
 the tool to report a violation.
 
-Tier 2 has five such controls, covering the counter-rewind, kind-agnostic
-keying, unsigned widening, missing-epoch, and missing-tombstone defects. If a
-control ever stops finding its counterexample, the corresponding proof has
-become vacuous and the run fails.
+Tier 2 has five transition-mutation controls (`control_kind_ignored`,
+`control_counter_rewinds`, `control_bump_epoch_scan_bug`,
+`control_release_unfiltered`, `control_no_graveyard_on_bump`). If a control
+ever stops finding its counterexample, the corresponding proof has become
+vacuous and the run fails.
 
-Tier 1's boundary model has the same shape: a clean check plus a witness that
-the defect is reachable, a positive control for the orphan state, and a check
-that the stated fix makes the defect unreachable.
+Tier 1 has matching controls for both models (`lifecycle-orphan-control`,
+`custody-defect-reachable`, `custody-orphan-reachable`) alongside the fixed
+and concurrent custody checks (`custody-fix-holds`, `custody-concurrent-holds`)
+and the Apalache symbolic check (`lifecycle-apalache`).
 
 ## What each tier does not prove
 

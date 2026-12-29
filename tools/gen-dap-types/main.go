@@ -39,6 +39,7 @@ type def struct {
 	Description string            `json:"description"`
 	Ref         string            `json:"$ref"`
 	Enum        []string          `json:"enum"`
+	OpenEnum    []string          `json:"_enum"`
 	Properties  map[string]*prop  `json:"properties"`
 	Required    []string          `json:"required"`
 	AllOf       []*def            `json:"allOf"`
@@ -382,12 +383,17 @@ func main() {
 			emittedCount++
 			continue
 		}
-		// Top-level enum defs become a named string type with constants.
-		if len(d.Enum) > 0 && !isRequestResponseEvent(n) {
+		// Top-level enum defs (both closed "enum" and open "_enum") become a
+		// named string type with constants.
+		enumVals := d.Enum
+		if len(enumVals) == 0 {
+			enumVals = d.OpenEnum
+		}
+		if len(enumVals) > 0 && !isRequestResponseEvent(n) {
 			tn := toGo(n)
 			fmt.Fprintf(&body, "// %s: %s\n", tn, oneLine(strings.TrimSpace(d.Description)))
 			fmt.Fprintf(&body, "type %s string\n\nconst (\n", tn)
-			for _, val := range d.Enum {
+			for _, val := range enumVals {
 				fmt.Fprintf(&body, "\t%s%s %s = %q\n", tn, fieldName(val), tn, val)
 			}
 			body.WriteString(")\n\n")
