@@ -1,0 +1,384 @@
+// Package mcpserver exposes workflow.Service as a thin MCP server with a
+// serialized Connection wrapper for emitting notifications/dap/event frames
+// and explicit ServerSession routing on every tool call.
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
+	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
+)
+
+// DAPEventMethod is the custom MCP notification method emitted for backend DAP events.
+const DAPEventMethod = "notifications/dap/event"
+
+// ErrNotConnected is returned when EmitNotification is called before Connect.
+var ErrNotConnected = errors.New("mcpserver: transport not connected")
+
+// SerializedConn wraps an mcp.Connection so SDK responses and custom
+// notifications/dap/event frames share a single write mutex and can never
+// interleave on the wire.
+type SerializedConn struct {
+	inner   mcp.Connection
+	writeMu sync.Mutex
+	closed  bool
+}
+
+var _ mcp.Connection = (*SerializedConn)(nil)
+
+// Read delegates to the underlying connection.
+func (c *SerializedConn) Read(ctx context.Context) (jsonrpc.Message, error) {
+	return c.inner.Read(ctx)
+}
+
+// Write serializes all outbound JSON-RPC messages through writeMu.
+func (c *SerializedConn) Write(ctx context.Context, msg jsonrpc.Message) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed {
+		return errors.New("mcpserver: connection closed")
+	}
+	return c.inner.Write(ctx, msg)
+}
+
+// EmitNotification writes a custom JSON-RPC notification under writeMu.
+func (c *SerializedConn) EmitNotification(ctx context.Context, method string, params any) error {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	return c.Write(ctx, &jsonrpc.Request{
+		Method: method,
+		Params: raw,
+	})
+}
+
+// Close closes the underlying connection.
+func (c *SerializedConn) Close() error {
+	c.writeMu.Lock()
+	c.closed = true
+	c.writeMu.Unlock()
+	return c.inner.Close()
+}
+
+// SessionID delegates to the underlying connection.
+func (c *SerializedConn) SessionID() string {
+	return c.inner.SessionID()
+}
+
+// NotifyTransport wraps any mcp.Transport to capture its SerializedConn so the
+// server can emit notifications/dap/event frames outside the SDK's built-in methods.
+type NotifyTransport struct {
+	Inner mcp.Transport
+
+	mu   sync.Mutex
+	conn *SerializedConn
+}
+
+var _ mcp.Transport = (*NotifyTransport)(nil)
+
+// Connect wraps the inner connection in a SerializedConn.
+func (t *NotifyTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	inner, err := t.Inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sc := &SerializedConn{inner: inner}
+	t.mu.Lock()
+	t.conn = sc
+	t.mu.Unlock()
+	return sc, nil
+}
+
+// Conn returns the active SerializedConn, or nil if not yet connected.
+func (t *NotifyTransport) Conn() *SerializedConn {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.conn
+}
+
+// EmitDAPEvent writes a notifications/dap/event frame on the connected transport.
+func (t *NotifyTransport) EmitDAPEvent(ctx context.Context, ev router.RouterEvent) error {
+	c := t.Conn()
+	if c == nil {
+		return ErrNotConnected
+	}
+	return c.EmitNotification(ctx, DAPEventMethod, ev)
+}
+
+// Server owns the MCP server and its shared workflow.Service.
+type Server struct {
+	mcp *mcp.Server
+	svc *workflow.Service
+}
+
+// New constructs an MCP server exposing workflow.Service tools.
+func New(svc *workflow.Service) *Server {
+	s := &Server{
+		svc: svc,
+		mcp: mcp.NewServer(&mcp.Implementation{
+			Name:    "mcp-dap-router",
+			Version: "0.1.0",
+		}, nil),
+	}
+	s.registerTools()
+	return s
+}
+
+// MCPServer returns the underlying SDK server.
+func (s *Server) MCPServer() *mcp.Server { return s.mcp }
+
+// Run connects over baseTransport wrapped in a NotifyTransport, forwards
+// router events as notifications/dap/event, and blocks until the session ends.
+func (s *Server) Run(ctx context.Context, baseTransport mcp.Transport) error {
+	nt := &NotifyTransport{Inner: baseTransport}
+	session, err := s.mcp.Connect(ctx, nt, nil)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	subID, ch := s.svc.Router().Subscribe()
+	defer s.svc.Router().Unsubscribe(subID)
+
+	fwdDone := make(chan struct{})
+	go func() {
+		defer close(fwdDone)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				_ = nt.EmitDAPEvent(ctx, ev)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	err = session.Wait()
+	return err
+}
+
+func textResult(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
+	}
+}
+
+func errResult(err error) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+		IsError: true,
+	}
+}
+
+// caller identifies the MCP session making a tool call explicitly rather than
+// relying on unexported context keys inside the SDK.
+type caller struct {
+	session *mcp.ServerSession
+}
+
+func callerFromRequest(req *mcp.CallToolRequest) caller {
+	if req == nil {
+		return caller{}
+	}
+	return caller{session: req.Session}
+}
+
+func (s *Server) registerTools() {
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_launch",
+		Description: "Spawn a new isolated DAP debug session (gdb, delve, or bash) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.LaunchParams) (*mcp.CallToolResult, any, error) {
+		return s.handleLaunch(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_attach",
+		Description: "Attach a new isolated DAP debug session to a live process ID.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
+		return s.handleAttach(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_sessions",
+		Description: "List all active DAP adapter sessions, their lifecycle phase, epoch, stop state, and dropped orphan response count.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		return s.handleSessions(ctx, callerFromRequest(req))
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_context",
+		Description: "Inspect stack frames, scopes, local variables, and captured output for a session. All returned IDs are VirtualIDs.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.ContextParams) (*mcp.CallToolResult, any, error) {
+		return s.handleContext(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_step",
+		Description: "Step over, in, or out in a session and wait for the next stop or termination.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.StepParams) (*mcp.CallToolResult, any, error) {
+		return s.handleStep(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_continue",
+		Description: "Continue execution in a session and wait for the next stop or termination.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.ContinueParams) (*mcp.CallToolResult, any, error) {
+		return s.handleContinue(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_pause",
+		Description: "Pause execution of a running session.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.PauseParams) (*mcp.CallToolResult, any, error) {
+		return s.handlePause(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_evaluate",
+		Description: "Evaluate an expression in a virtualized frame (explicitly preserving 0-based backend frame IDs such as GDB frame 0).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.EvaluateParams) (*mcp.CallToolResult, any, error) {
+		return s.handleEvaluate(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_breakpoint",
+		Description: "Set line breakpoints for a file and/or function breakpoints in a session.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.BreakpointParams) (*mcp.CallToolResult, any, error) {
+		return s.handleBreakpoint(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_set_variable",
+		Description: "Modify a variable inside a virtualized variablesReference container.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.SetVariableParams) (*mcp.CallToolResult, any, error) {
+		return s.handleSetVariable(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_info",
+		Description: "Query threads, breakpoints, sources, or modules for a session.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.InfoParams) (*mcp.CallToolResult, any, error) {
+		return s.handleInfo(ctx, callerFromRequest(req), in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_stop",
+		Description: "Terminate or detach one session without disturbing any other active session.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.StopParams) (*mcp.CallToolResult, any, error) {
+		return s.handleStop(ctx, callerFromRequest(req), in)
+	})
+}
+
+func (s *Server) handleLaunch(ctx context.Context, _ caller, in workflow.LaunchParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Launch(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleAttach(ctx context.Context, _ caller, in workflow.AttachParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Attach(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleSessions(_ context.Context, _ caller) (*mcp.CallToolResult, any, error) {
+	sessions := s.svc.ListSessions()
+	if len(sessions) == 0 {
+		return textResult("No active sessions."), nil, nil
+	}
+	var b strings.Builder
+	for _, info := range sessions {
+		fmt.Fprintf(&b, "session %d (epoch %d, %s): phase=%s stopped=%t orphans=%d\n",
+			info.ServerID, info.Epoch, info.AdapterID, info.Phase, info.Stopped, info.OrphanDrops)
+	}
+	return textResult(strings.TrimRight(b.String(), "\n")), nil, nil
+}
+
+func (s *Server) handleContext(ctx context.Context, _ caller, in workflow.ContextParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Context(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleStep(ctx context.Context, _ caller, in workflow.StepParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Step(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleContinue(ctx context.Context, _ caller, in workflow.ContinueParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Continue(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handlePause(ctx context.Context, _ caller, in workflow.PauseParams) (*mcp.CallToolResult, any, error) {
+	msg, err := s.svc.Pause(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(msg), nil, nil
+}
+
+func (s *Server) handleEvaluate(ctx context.Context, _ caller, in workflow.EvaluateParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.Evaluate(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleBreakpoint(ctx context.Context, _ caller, in workflow.BreakpointParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.SetBreakpoints(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleSetVariable(ctx context.Context, _ caller, in workflow.SetVariableParams) (*mcp.CallToolResult, any, error) {
+	res, err := s.svc.SetVariable(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(res.FormatText()), nil, nil
+}
+
+func (s *Server) handleInfo(ctx context.Context, _ caller, in workflow.InfoParams) (*mcp.CallToolResult, any, error) {
+	msg, err := s.svc.Info(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(msg), nil, nil
+}
+
+func (s *Server) handleStop(ctx context.Context, _ caller, in workflow.StopParams) (*mcp.CallToolResult, any, error) {
+	msg, err := s.svc.Stop(ctx, in)
+	if err != nil {
+		return errResult(err), nil, nil
+	}
+	return textResult(msg), nil, nil
+}

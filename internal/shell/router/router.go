@@ -1,0 +1,815 @@
+// Package router implements the Tier 3 multi-adapter DAP supervisor and
+// response-custody transport guided by spec/lifecycle/DapLifecycle.tla and
+// spec/boundary/BoundaryCustodyFixed.tla.
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pngdeity/mcp-dap-router/internal/core"
+	"github.com/pngdeity/mcp-dap-router/internal/protocol/dap"
+	"github.com/pngdeity/mcp-dap-router/internal/shell/adapter"
+	"github.com/pngdeity/mcp-dap-router/internal/shell/dapwire"
+)
+
+// Phase mirrors DapLifecycle.tla's per-server lifecycle state machine.
+type Phase string
+
+const (
+	PhaseInit        Phase = "init"
+	PhaseConfiguring Phase = "configuring"
+	PhaseLive        Phase = "live"
+	PhaseCrashed     Phase = "crashed"
+	PhaseStopped     Phase = "stopped"
+)
+
+// ErrAdapterCrashed is returned to waiting requests when the adapter stream
+// closes unexpectedly or fails to decode.
+var ErrAdapterCrashed = errors.New("router: adapter crashed or disconnected")
+
+// ErrKindMismatch is returned when a VirtualID resolves to a binding of a
+// different IDKind than requested.
+var ErrKindMismatch = errors.New("router: virtual id kind mismatch")
+
+// ErrServerNotLive is returned when an operation requires a configuring or live server.
+var ErrServerNotLive = errors.New("router: server is not live")
+
+// ResponseFrame holds a matched DAP response frame and its raw JSON payload.
+type ResponseFrame struct {
+	Envelope dapwire.Envelope
+	Raw      json.RawMessage
+	Err      error
+}
+
+// RouterEvent is emitted to subscribers when a live adapter produces a DAP event.
+// DAP identifiers known to the router are translated into VirtualIDs.
+type RouterEvent struct {
+	ServerID  core.ServerID   `json:"serverId"`
+	Epoch     core.Epoch      `json:"epoch"`
+	Event     string          `json:"event"`
+	Seq       uint64          `json:"seq"`
+	Body      json.RawMessage `json:"body,omitempty"`
+	ThreadVID core.VirtualID  `json:"threadId,omitempty"`
+}
+
+// OutputEntry records one captured OutputEvent line from an adapter.
+type OutputEntry struct {
+	Category string
+	Output   string
+	Time     time.Time
+}
+
+// SessionInfo summarizes one managed adapter for inspection.
+type SessionInfo struct {
+	ServerID      core.ServerID `json:"serverId"`
+	Epoch         core.Epoch    `json:"epoch"`
+	AdapterID     string        `json:"adapterId"`
+	Phase         Phase         `json:"phase"`
+	Stopped       bool          `json:"stopped"`
+	StopReason    string        `json:"stopReason,omitempty"`
+	ThreadVID     core.VirtualID `json:"threadId,omitempty"`
+	LastError     string        `json:"lastError,omitempty"`
+	OrphanDrops   uint64        `json:"orphanDrops"`
+	HasExited     bool          `json:"hasExited"`
+	HasTerminated bool          `json:"hasTerminated"`
+}
+
+const (
+	maxOutputEntries = 200
+	maxEventHistory  = 128
+	cancelTimeout    = 2 * time.Second
+)
+
+type sequencedEvent struct {
+	seq uint64
+	env dapwire.Envelope
+	raw json.RawMessage
+}
+
+type managedServer struct {
+	id      core.ServerID
+	backend adapter.Backend
+	conn    *dapwire.Conn
+	router  *Router
+
+	// Sequence allocation and pending waiter registration share pendingMu so
+	// issuing a request and registering its waiter are atomic (BoundaryCustodyFixed).
+	pendingMu   sync.Mutex
+	nextSeq     int32
+	pending     map[int32]chan ResponseFrame
+	orphanDrops atomic.Uint64
+
+	mu            sync.Mutex
+	epoch         core.Epoch
+	phase         Phase
+	capabilities  dap.Capabilities
+	lastErr       string
+	stopped       bool
+	stopReason    string
+	stoppedDAP    core.DAPID
+	stoppedVID    core.VirtualID
+	hasStoppedDAP bool
+	hasExited     bool
+	hasTerminated bool
+	outputs       []OutputEntry
+	events        []sequencedEvent
+	eventSeq      uint64
+	eventNotify   chan struct{}
+	done          chan struct{}
+	stopOnce      sync.Once
+}
+
+func newManagedServer(r *Router, id core.ServerID, epoch core.Epoch, b adapter.Backend, rwc io.ReadWriteCloser) *managedServer {
+	s := &managedServer{
+		id:          id,
+		epoch:       epoch,
+		phase:       PhaseConfiguring,
+		backend:     b,
+		conn:        dapwire.NewConn(rwc),
+		router:      r,
+		pending:     make(map[int32]chan ResponseFrame),
+		eventNotify: make(chan struct{}),
+		done:        make(chan struct{}),
+	}
+	go s.pump()
+	return s
+}
+
+func (s *managedServer) setLogger(w io.Writer) {
+	s.conn.SetLogger(w)
+}
+
+func (s *managedServer) setCapabilities(caps dap.Capabilities) {
+	s.mu.Lock()
+	s.capabilities = caps
+	s.mu.Unlock()
+}
+
+func (s *managedServer) getCapabilities() dap.Capabilities {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.capabilities
+}
+
+func (s *managedServer) setPhase(p Phase) {
+	s.mu.Lock()
+	if s.phase != PhaseStopped {
+		s.phase = p
+	}
+	s.mu.Unlock()
+}
+
+func (s *managedServer) info() SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionInfo{
+		ServerID:      s.id,
+		Epoch:         s.epoch,
+		AdapterID:     s.backend.AdapterID(),
+		Phase:         s.phase,
+		Stopped:       s.stopped,
+		StopReason:    s.stopReason,
+		ThreadVID:     s.stoppedVID,
+		LastError:     s.lastErr,
+		OrphanDrops:   s.orphanDrops.Load(),
+		HasExited:     s.hasExited,
+		HasTerminated: s.hasTerminated,
+	}
+}
+
+// sendAndWait atomically allocates a sequence number, registers its waiter,
+// sends the DAP request, and waits for the matching response_seq or ctx.Done().
+// No unawaited request and no seq-blind read exist in this transport.
+func (s *managedServer) sendAndWait(ctx context.Context, cmd string, args any) (ResponseFrame, error) {
+	s.mu.Lock()
+	phase := s.phase
+	s.mu.Unlock()
+	if phase == PhaseStopped || phase == PhaseCrashed {
+		return ResponseFrame{}, fmt.Errorf("%w: server %d phase=%s", ErrServerNotLive, s.id, phase)
+	}
+
+	ch := make(chan ResponseFrame, 1)
+	s.pendingMu.Lock()
+	s.nextSeq++
+	seq := s.nextSeq
+	s.pending[seq] = ch
+	s.pendingMu.Unlock()
+
+	defer func() {
+		s.pendingMu.Lock()
+		delete(s.pending, seq)
+		s.pendingMu.Unlock()
+	}()
+
+	payload, err := dapwire.BuildRequest(seq, cmd, args)
+	if err != nil {
+		return ResponseFrame{}, err
+	}
+	if err := s.conn.WriteRaw(payload); err != nil {
+		return ResponseFrame{}, err
+	}
+
+	select {
+	case resp := <-ch:
+		if resp.Err != nil {
+			return resp, resp.Err
+		}
+		if !resp.Envelope.Success {
+			msg := resp.Envelope.Message
+			if msg == "" {
+				msg = "request failed"
+			}
+			return resp, fmt.Errorf("dap %s failed: %s", cmd, msg)
+		}
+		return resp, nil
+	case <-ctx.Done():
+		s.bestEffortCancel(seq)
+		return ResponseFrame{}, ctx.Err()
+	}
+}
+
+func (s *managedServer) bestEffortCancel(reqSeq int32) {
+	caps := s.getCapabilities()
+	if caps.SupportsCancelRequest == nil || !*caps.SupportsCancelRequest {
+		return
+	}
+	s.mu.Lock()
+	phase := s.phase
+	s.mu.Unlock()
+	if phase == PhaseStopped || phase == PhaseCrashed {
+		return
+	}
+	s.pendingMu.Lock()
+	s.nextSeq++
+	cancelSeq := s.nextSeq
+	s.pendingMu.Unlock()
+	// Cancel is a fire-and-forget protocol hint; we register no waiter so a
+	// late cancel response is cleanly dropped as an unawaited response by pump().
+	payload, err := dapwire.BuildRequest(cancelSeq, string(dap.CommandCancelRequest), map[string]any{
+		"requestId": reqSeq,
+	})
+	if err == nil {
+		_ = s.conn.WriteRaw(payload)
+	}
+}
+
+// eventCursor returns the current event sequence number. Callers snapshot this
+// before issuing continue/step/launch so WaitEvent never misses or double-counts
+// an event that races the response.
+func (s *managedServer) eventCursor() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.eventSeq
+}
+
+// waitEvent blocks until an event strictly after cursor matches pred, the
+// server crashes/stops, or ctx is canceled.
+func (s *managedServer) waitEvent(ctx context.Context, cursor uint64, pred func(dapwire.Envelope) bool) (dapwire.Envelope, uint64, error) {
+	for {
+		s.mu.Lock()
+		for _, ev := range s.events {
+			if ev.seq > cursor && pred(ev.env) {
+				s.mu.Unlock()
+				return ev.env, ev.seq, nil
+			}
+		}
+		phase := s.phase
+		notify := s.eventNotify
+		s.mu.Unlock()
+
+		if phase == PhaseCrashed || phase == PhaseStopped {
+			return dapwire.Envelope{}, cursor, fmt.Errorf("%w: server %d phase=%s", ErrAdapterCrashed, s.id, phase)
+		}
+
+		select {
+		case <-notify:
+		case <-ctx.Done():
+			return dapwire.Envelope{}, cursor, ctx.Err()
+		}
+	}
+}
+
+func (s *managedServer) drainOutputs() []OutputEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.outputs) == 0 {
+		return nil
+	}
+	out := make([]OutputEntry, len(s.outputs))
+	copy(out, s.outputs)
+	s.outputs = s.outputs[:0]
+	return out
+}
+
+func (s *managedServer) currentStop() (stopped bool, reason string, threadDAP core.DAPID, hasThread bool, threadVID core.VirtualID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped, s.stopReason, s.stoppedDAP, s.hasStoppedDAP, s.stoppedVID
+}
+
+func (s *managedServer) markContinued() {
+	s.mu.Lock()
+	s.stopped = false
+	s.stopReason = ""
+	s.mu.Unlock()
+}
+
+// pump is the sole reader goroutine for this adapter. It ALWAYS drains the
+// stream until EOF/error and NEVER blocks on subscribers (OutboxDrains).
+func (s *managedServer) pump() {
+	defer close(s.done)
+	for {
+		env, raw, err := s.conn.ReadEnvelope()
+		if err != nil {
+			s.handleReadFailure(err)
+			return
+		}
+		switch env.Type {
+		case "response":
+			s.pendingMu.Lock()
+			ch, ok := s.pending[env.RequestSeq]
+			if ok {
+				delete(s.pending, env.RequestSeq)
+			}
+			s.pendingMu.Unlock()
+			if !ok {
+				// Orphan / post-timeout / canceled response: drop safely.
+				s.orphanDrops.Add(1)
+				continue
+			}
+			ch <- ResponseFrame{Envelope: env, Raw: raw}
+
+		case "event":
+			s.handleEvent(env, raw)
+
+		default:
+			// Reverse requests or unknown frame types do not block the pump.
+			s.orphanDrops.Add(1)
+		}
+	}
+}
+
+func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
+	var threadVID core.VirtualID
+
+	switch env.Event {
+	case string(dap.EventNameStoppedEvent):
+		var body dap.StoppedEventBody
+		if err := json.Unmarshal(env.Body, &body); err == nil {
+			if body.ThreadId != nil {
+				tid := core.DAPID(*body.ThreadId)
+				if vid, verr := s.router.Virtualize(s.id, core.KindThread, tid); verr == nil {
+					threadVID = vid
+				}
+				s.mu.Lock()
+				s.stopped = true
+				s.stopReason = body.Reason
+				s.stoppedDAP = tid
+				s.stoppedVID = threadVID
+				s.hasStoppedDAP = true
+				s.mu.Unlock()
+			} else {
+				s.mu.Lock()
+				s.stopped = true
+				s.stopReason = body.Reason
+				s.mu.Unlock()
+			}
+		}
+
+	case string(dap.EventNameContinuedEvent):
+		s.mu.Lock()
+		s.stopped = false
+		s.stopReason = ""
+		s.mu.Unlock()
+
+	case string(dap.EventNameOutputEvent):
+		var body dap.OutputEventBody
+		if err := json.Unmarshal(env.Body, &body); err == nil && body.Output != "" {
+			cat := body.Category
+			if cat == "" {
+				cat = "console"
+			}
+			s.mu.Lock()
+			s.outputs = append(s.outputs, OutputEntry{Category: cat, Output: body.Output, Time: time.Now()})
+			if len(s.outputs) > maxOutputEntries {
+				s.outputs = s.outputs[len(s.outputs)-maxOutputEntries:]
+			}
+			s.mu.Unlock()
+		}
+
+	case string(dap.EventNameTerminatedEvent):
+		s.mu.Lock()
+		s.hasTerminated = true
+		s.stopped = false
+		s.mu.Unlock()
+
+	case string(dap.EventNameExitedEvent):
+		s.mu.Lock()
+		s.hasExited = true
+		s.mu.Unlock()
+	}
+
+	s.mu.Lock()
+	if s.phase == PhaseStopped {
+		// Per NotificationsAreAttributable in DapLifecycle.tla, suppress events
+		// once the server is stopped.
+		s.mu.Unlock()
+		return
+	}
+	s.eventSeq++
+	evSeq := s.eventSeq
+	epoch := s.epoch
+	s.events = append(s.events, sequencedEvent{seq: evSeq, env: env, raw: raw})
+	if len(s.events) > maxEventHistory {
+		s.events = s.events[len(s.events)-maxEventHistory:]
+	}
+	prev := s.eventNotify
+	s.eventNotify = make(chan struct{})
+	s.mu.Unlock()
+	close(prev)
+
+	s.router.broadcast(RouterEvent{
+		ServerID:  s.id,
+		Epoch:     epoch,
+		Event:     env.Event,
+		Seq:       evSeq,
+		Body:      env.Body,
+		ThreadVID: threadVID,
+	})
+}
+
+func (s *managedServer) handleReadFailure(err error) {
+	s.mu.Lock()
+	wasStopped := s.phase == PhaseStopped
+	if !wasStopped {
+		s.phase = PhaseCrashed
+		s.lastErr = err.Error()
+		s.stopped = false
+	}
+	prev := s.eventNotify
+	s.eventNotify = make(chan struct{})
+	s.mu.Unlock()
+	close(prev)
+
+	failErr := fmt.Errorf("%w: %v", ErrAdapterCrashed, err)
+	s.pendingMu.Lock()
+	for seq, ch := range s.pending {
+		ch <- ResponseFrame{Err: failErr}
+		delete(s.pending, seq)
+	}
+	s.pendingMu.Unlock()
+
+	if !wasStopped {
+		s.mu.Lock()
+		epoch := s.epoch
+		evSeq := s.eventSeq + 1
+		s.eventSeq = evSeq
+		s.mu.Unlock()
+		s.router.broadcast(RouterEvent{
+			ServerID: s.id,
+			Epoch:    epoch,
+			Event:    "adapter_crashed",
+			Seq:      evSeq,
+		})
+	}
+}
+
+func (s *managedServer) closeTransport() {
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.phase = PhaseStopped
+		prev := s.eventNotify
+		s.eventNotify = make(chan struct{})
+		s.mu.Unlock()
+		close(prev)
+		_ = s.conn.Close()
+		_ = s.backend.Close()
+		<-s.done
+	})
+}
+
+// Router multiplexes one or more frontends (MCP, CLI daemon) onto N isolated
+// backend DAP adapters using internal/core.Table for verified ID virtualization
+// and epoch-based stale-handle rejection.
+type Router struct {
+	mu      sync.Mutex
+	table   *core.Table
+	servers map[core.ServerID]*managedServer
+
+	subMu  sync.Mutex
+	nextID uint64
+	subs   map[uint64]chan RouterEvent
+}
+
+// New creates a new Router backed by a fresh pure core.Table.
+func New() *Router {
+	return &Router{
+		table:   core.NewTable(),
+		servers: make(map[core.ServerID]*managedServer),
+		subs:    make(map[uint64]chan RouterEvent),
+	}
+}
+
+// Spawn allocates a ServerID + Epoch in core.Table, starts backend, and begins
+// pumping frames from the adapter.
+func (r *Router) Spawn(ctx context.Context, b adapter.Backend, stderr io.Writer) (core.ServerID, core.Epoch, error) {
+	rwc, err := b.Spawn(ctx, stderr)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	r.mu.Lock()
+	id, epoch, err := r.table.AllocServer()
+	if err != nil {
+		r.mu.Unlock()
+		_ = rwc.Close()
+		_ = b.Close()
+		return 0, 0, err
+	}
+	srv := newManagedServer(r, id, epoch, b, rwc)
+	r.servers[id] = srv
+	r.mu.Unlock()
+	return id, epoch, nil
+}
+
+// Backend returns the backend associated with serverID.
+func (r *Router) Backend(serverID core.ServerID) (adapter.Backend, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return nil, err
+	}
+	return srv.backend, nil
+}
+
+// SetProtocolLogger sets a protocol message logger on serverID.
+func (r *Router) SetProtocolLogger(serverID core.ServerID, w io.Writer) error {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return err
+	}
+	srv.setLogger(w)
+	return nil
+}
+
+// SetCapabilities records the adapter's InitializeResponse capabilities.
+func (r *Router) SetCapabilities(serverID core.ServerID, caps dap.Capabilities) error {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return err
+	}
+	srv.setCapabilities(caps)
+	return nil
+}
+
+// Capabilities returns the adapter's recorded capabilities.
+func (r *Router) Capabilities(serverID core.ServerID) (dap.Capabilities, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return dap.Capabilities{}, err
+	}
+	return srv.getCapabilities(), nil
+}
+
+// MarkLive transitions a server from configuring to live.
+func (r *Router) MarkLive(serverID core.ServerID) error {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return err
+	}
+	srv.setPhase(PhaseLive)
+	return nil
+}
+
+// Call sends a DAP request to serverID and awaits the exact matching response_seq.
+func (r *Router) Call(ctx context.Context, serverID core.ServerID, cmd string, args any) (ResponseFrame, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return ResponseFrame{}, err
+	}
+	return srv.sendAndWait(ctx, cmd, args)
+}
+
+// EventCursor snapshots the current event sequence number on serverID.
+func (r *Router) EventCursor(serverID core.ServerID) (uint64, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return 0, err
+	}
+	return srv.eventCursor(), nil
+}
+
+// WaitEvent waits for a DAP event strictly after cursor matching pred.
+func (r *Router) WaitEvent(ctx context.Context, serverID core.ServerID, cursor uint64, pred func(dapwire.Envelope) bool) (dapwire.Envelope, uint64, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return dapwire.Envelope{}, cursor, err
+	}
+	return srv.waitEvent(ctx, cursor, pred)
+}
+
+// MarkContinued clears the stopped state on serverID.
+func (r *Router) MarkContinued(serverID core.ServerID) error {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return err
+	}
+	srv.markContinued()
+	return nil
+}
+
+// CurrentStop returns the last observed stop state for serverID.
+func (r *Router) CurrentStop(serverID core.ServerID) (stopped bool, reason string, threadDAP core.DAPID, hasThread bool, threadVID core.VirtualID, err error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return false, "", 0, false, 0, err
+	}
+	stopped, reason, threadDAP, hasThread, threadVID = srv.currentStop()
+	return stopped, reason, threadDAP, hasThread, threadVID, nil
+}
+
+// DrainOutputs returns and clears captured OutputEvent entries for serverID.
+func (r *Router) DrainOutputs(serverID core.ServerID) ([]OutputEntry, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return nil, err
+	}
+	return srv.drainOutputs(), nil
+}
+
+// Virtualize maps a (serverID, currentEpoch, kind, dapID) to a VirtualID.
+func (r *Router) Virtualize(serverID core.ServerID, kind core.IDKind, dapID core.DAPID) (core.VirtualID, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	srv, ok := r.servers[serverID]
+	if !ok {
+		return 0, fmt.Errorf("%w: %d", core.ErrUnknownServer, serverID)
+	}
+	srv.mu.Lock()
+	epoch := srv.epoch
+	srv.mu.Unlock()
+	return r.table.Virtualize(serverID, epoch, kind, dapID)
+}
+
+// Resolve translates a VirtualID back to its Binding and verifies expectedKind.
+// Distinct errors are preserved: core.ErrStaleEpoch vs core.ErrUnknownID vs ErrKindMismatch.
+func (r *Router) Resolve(vid core.VirtualID, expectedKind core.IDKind) (core.Binding, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, err := r.table.Resolve(vid)
+	if err != nil {
+		return core.Binding{}, err
+	}
+	if b.Kind != expectedKind {
+		return core.Binding{}, fmt.Errorf("%w: handle %d is %s, expected %s", ErrKindMismatch, vid, b.Kind, expectedKind)
+	}
+	return b, nil
+}
+
+// BumpEpoch advances serverID's incarnation, tombstoning all previous handles
+// so subsequent Resolve calls return core.ErrStaleEpoch.
+func (r *Router) BumpEpoch(serverID core.ServerID) (core.Epoch, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	srv, ok := r.servers[serverID]
+	if !ok {
+		return 0, fmt.Errorf("%w: %d", core.ErrUnknownServer, serverID)
+	}
+	epoch, err := r.table.BumpEpoch(serverID)
+	if err != nil {
+		return 0, err
+	}
+	srv.mu.Lock()
+	srv.epoch = epoch
+	srv.stopped = false
+	srv.stopReason = ""
+	srv.stoppedVID = 0
+	srv.hasStoppedDAP = false
+	srv.mu.Unlock()
+	return epoch, nil
+}
+
+// Stop sends a best-effort DAP disconnect, closes serverID's backend, and
+// releases only serverID's bindings in core.Table without disturbing any other server.
+func (r *Router) Stop(ctx context.Context, serverID core.ServerID, detach bool) error {
+	r.mu.Lock()
+	srv, ok := r.servers[serverID]
+	if !ok {
+		r.mu.Unlock()
+		return fmt.Errorf("%w: %d", core.ErrUnknownServer, serverID)
+	}
+	r.mu.Unlock()
+
+	dctx, cancel := context.WithTimeout(ctx, cancelTimeout)
+	discDone := make(chan struct{})
+	go func() {
+		defer close(discDone)
+		_, _ = srv.sendAndWait(dctx, string(dap.CommandDisconnectRequest), map[string]any{
+			"terminateDebuggee": !detach,
+		})
+	}()
+	select {
+	case <-discDone:
+	case <-dctx.Done():
+	}
+	cancel()
+
+	// Closing the transport unblocks any stuck WriteRaw (e.g., a wedged adapter
+	// whose stdin pipe is full) and stops the pump cleanly.
+	srv.closeTransport()
+	<-discDone
+
+	r.mu.Lock()
+	delete(r.servers, serverID)
+	r.table.ReleaseServer(serverID)
+	r.mu.Unlock()
+	return nil
+}
+
+// CloseAll stops every active adapter.
+func (r *Router) CloseAll(ctx context.Context) {
+	r.mu.Lock()
+	ids := make([]core.ServerID, 0, len(r.servers))
+	for id := range r.servers {
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+	for _, id := range ids {
+		_ = r.Stop(ctx, id, false)
+	}
+}
+
+// ListSessions returns snapshots of all tracked servers.
+func (r *Router) ListSessions() []SessionInfo {
+	r.mu.Lock()
+	srvs := make([]*managedServer, 0, len(r.servers))
+	for _, srv := range r.servers {
+		srvs = append(srvs, srv)
+	}
+	r.mu.Unlock()
+	out := make([]SessionInfo, 0, len(srvs))
+	for _, srv := range srvs {
+		out = append(out, srv.info())
+	}
+	return out
+}
+
+// Info returns the SessionInfo snapshot for serverID.
+func (r *Router) Info(serverID core.ServerID) (SessionInfo, error) {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	return srv.info(), nil
+}
+
+// Subscribe registers a non-blocking buffered subscriber for router events.
+func (r *Router) Subscribe() (uint64, <-chan RouterEvent) {
+	r.subMu.Lock()
+	defer r.subMu.Unlock()
+	r.nextID++
+	id := r.nextID
+	ch := make(chan RouterEvent, 64)
+	r.subs[id] = ch
+	return id, ch
+}
+
+// Unsubscribe removes a subscriber previously created by Subscribe.
+func (r *Router) Unsubscribe(id uint64) {
+	r.subMu.Lock()
+	ch, ok := r.subs[id]
+	if ok {
+		delete(r.subs, id)
+		close(ch)
+	}
+	r.subMu.Unlock()
+}
+
+func (r *Router) broadcast(ev RouterEvent) {
+	r.subMu.Lock()
+	for _, ch := range r.subs {
+		// Non-blocking send guarantees a slow subscriber can never wedge the
+		// adapter pump (OutboxDrains liveness).
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	r.subMu.Unlock()
+}
+
+func (r *Router) server(id core.ServerID) (*managedServer, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	srv, ok := r.servers[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", core.ErrUnknownServer, id)
+	}
+	return srv, nil
+}

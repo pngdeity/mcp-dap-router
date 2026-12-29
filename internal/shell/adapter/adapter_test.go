@@ -1,0 +1,152 @@
+package adapter
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestDelveListenAddress(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"", "127.0.0.1:0", false},
+		{"0", "127.0.0.1:0", false},
+		{":0", "127.0.0.1:0", false},
+		{"4567", "127.0.0.1:4567", false},
+		{"0.0.0.0:4567", "", true},
+		{"99999", "", true},
+		{"abc", "", true},
+	}
+	for _, tc := range cases {
+		got, err := delveListenAddress(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("delveListenAddress(%q) err=%v wantErr=%v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("delveListenAddress(%q)=%q want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestGDBBackendArgsAndVersionOrdering(t *testing.T) {
+	g := &GDBBackend{}
+	if _, err := g.LaunchArgs("source", "/a.c", false, nil); err == nil {
+		t.Fatal("expected source mode error for gdb")
+	}
+	args, err := g.LaunchArgs("binary", "/a.out", true, []string{"x"})
+	if err != nil {
+		t.Fatalf("LaunchArgs: %v", err)
+	}
+	if args["program"] != "/a.out" || args["stopAtBeginningOfMainSubprogram"] != true {
+		t.Fatalf("unexpected LaunchArgs: %#v", args)
+	}
+	if g.CoreRequestType() != "attach" {
+		t.Fatalf("expected CoreRequestType attach, got %s", g.CoreRequestType())
+	}
+	attach, err := g.AttachArgs(42, "/a.out", true)
+	if err != nil || !reflect.DeepEqual(attach, map[string]any{"pid": 42, "program": "/a.out"}) {
+		t.Fatalf("unexpected AttachArgs: %#v err=%v", attach, err)
+	}
+
+	g.majorVer = 15
+	if !g.LaunchAfterConfiguration() {
+		t.Fatal("expected GDB 15 LaunchAfterConfiguration=true")
+	}
+	g.majorVer = 16
+	if g.LaunchAfterConfiguration() {
+		t.Fatal("expected GDB 16 LaunchAfterConfiguration=false")
+	}
+	g.majorVer = 18
+	if g.LaunchAfterConfiguration() {
+		t.Fatal("expected GDB 18 LaunchAfterConfiguration=false")
+	}
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close before Spawn should be nil, got %v", err)
+	}
+}
+
+func TestBashBackendModes(t *testing.T) {
+	node := &BashBackend{}
+	if _, err := node.Spawn(context.Background(), io.Discard); err == nil {
+		t.Fatal("expected error when neither BinaryPath nor AdapterPath is set")
+	}
+	args, err := node.LaunchArgs("source", "/s.sh", true, []string{"a"})
+	if err != nil {
+		t.Fatalf("node LaunchArgs: %v", err)
+	}
+	if args["type"] != "bashdb" || args["pathBash"] != "/bin/bash" || args["stopOnEntry"] != true {
+		t.Fatalf("unexpected node LaunchArgs: %#v", args)
+	}
+	if _, err := node.CoreArgs("/s.sh", "/c"); err == nil {
+		t.Fatal("expected core error")
+	}
+	if _, err := node.AttachArgs(1, "", false); err == nil {
+		t.Fatal("expected attach error")
+	}
+
+	goAdapter := &BashBackend{BinaryPath: "/usr/local/bin/shell-debug-adapter"}
+	goArgs, err := goAdapter.LaunchArgs("source", "/s.sh", false, nil)
+	if err != nil {
+		t.Fatalf("goAdapter LaunchArgs: %v", err)
+	}
+	if goArgs["type"] != "bash" || goArgs["stopOnEntry"] != false {
+		t.Fatalf("unexpected goAdapter LaunchArgs: %#v", goArgs)
+	}
+
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "nope.js")
+	node.AdapterPath = bad
+	if _, err := node.Spawn(context.Background(), io.Discard); err == nil || !strings.Contains(err.Error(), "invalid bash adapter path") {
+		t.Fatalf("expected invalid path error, got %v", err)
+	}
+}
+
+func TestPrepareGDBLog(t *testing.T) {
+	priv := filepath.Join(t.TempDir(), "priv")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareGDBLog(filepath.Join(priv, "dap.log")); err != nil {
+		t.Fatalf("expected valid log path, got %v", err)
+	}
+	if err := prepareGDBLog("relative.log"); err == nil {
+		t.Fatal("expected relative path rejected")
+	}
+	if err := prepareGDBLog(filepath.Join(priv, "bad;name.log")); err == nil {
+		t.Fatal("expected metachar path rejected")
+	}
+}
+
+func TestPipeBackendIdempotentClose(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	closed := 0
+	p := &PipeBackend{
+		RWC: c1,
+		OnClose: func() error {
+			closed++
+			return nil
+		},
+	}
+	if _, err := p.Spawn(context.Background(), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if closed != 1 {
+		t.Fatalf("expected OnClose called once, got %d", closed)
+	}
+}

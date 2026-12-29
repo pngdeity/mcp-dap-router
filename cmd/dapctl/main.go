@@ -1,0 +1,362 @@
+// Command dapctl is a thin, zero-context-tax CLI client driving the shared
+// mcp-dap-router Unix-socket daemon.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/pngdeity/mcp-dap-router/internal/shell/daemon"
+	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
+	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+	ctx := context.Background()
+
+	var err error
+	switch sub {
+	case "daemon":
+		err = cmdDaemon(ctx, args)
+	case "launch":
+		err = cmdLaunch(ctx, args)
+	case "attach":
+		err = cmdAttach(ctx, args)
+	case "sessions":
+		err = cmdSessions(ctx, args)
+	case "context":
+		err = cmdContext(ctx, args)
+	case "step":
+		err = cmdStep(ctx, args)
+	case "continue":
+		err = cmdContinue(ctx, args)
+	case "eval":
+		err = cmdEval(ctx, args)
+	case "bp":
+		err = cmdBP(ctx, args)
+	case "stop":
+		err = cmdStop(ctx, args)
+	case "shutdown":
+		err = cmdShutdown(ctx, args)
+	case "-h", "--help", "help":
+		usage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dapctl %s: %v\n", sub, err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `usage: dapctl <command> [flags]
+
+commands:
+  daemon    run foreground Unix-socket daemon
+  launch    start a new debug session
+  attach    attach to a live process
+  sessions  list active sessions
+  context   inspect frames, scopes, variables, and output
+  step      step over, in, or out
+  continue  resume execution until next stop
+  eval      evaluate an expression in a virtualized frame
+  bp        set line breakpoints in a file
+  stop      terminate or detach a session
+  shutdown  stop the daemon`)
+}
+
+func printOut(asJSON bool, v any, text string) error {
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(v)
+	}
+	fmt.Println(text)
+	return nil
+}
+
+func parseBreaks(raw string) ([]workflow.BreakpointSpec, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var out []workflow.BreakpointSpec
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		idx := strings.LastIndex(item, ":")
+		if idx <= 0 {
+			out = append(out, workflow.BreakpointSpec{Function: item})
+			continue
+		}
+		ln, err := strconv.Atoi(item[idx+1:])
+		if err != nil || ln <= 0 {
+			return nil, fmt.Errorf("invalid breakpoint %q", item)
+		}
+		out = append(out, workflow.BreakpointSpec{File: item[:idx], Line: workflow.FlexInt(ln)})
+	}
+	return out, nil
+}
+
+func cmdDaemon(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	svc := workflow.New(router.New(), nil)
+	srv := daemon.New(svc, *sock)
+	if err := srv.Listen(); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "dapctl daemon listening at %s\n", srv.SocketPath())
+	return srv.Serve(ctx)
+}
+
+func cmdLaunch(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("launch", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, delve, or bash")
+	mode := fs.String("mode", "binary", "launch mode: binary or source")
+	path := fs.String("path", "", "program path")
+	breaks := fs.String("break", "", "comma-separated file:line or function breakpoints")
+	stopEntry := fs.Bool("stop-on-entry", false, "stop at program entry")
+	full := fs.Bool("full", false, "return full context on stop")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	bps, err := parseBreaks(*breaks)
+	if err != nil {
+		return err
+	}
+	var res workflow.StopResult
+	err = daemon.Call(ctx, *sock, "launch", workflow.LaunchParams{
+		Debugger:    *debugger,
+		Mode:        *mode,
+		Path:        *path,
+		Breakpoints: bps,
+		StopOnEntry: *stopEntry,
+		FullContext: *full,
+	}, &res)
+	if err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res.FormatText())
+}
+
+func cmdAttach(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb or delve")
+	pid := fs.Int("pid", 0, "process ID")
+	path := fs.String("path", "", "optional executable path")
+	full := fs.Bool("full", false, "return full context on stop")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var res workflow.StopResult
+	err := daemon.Call(ctx, *sock, "attach", workflow.AttachParams{
+		Debugger:    *debugger,
+		ProcessID:   workflow.FlexInt(*pid),
+		Path:        *path,
+		FullContext: *full,
+	}, &res)
+	if err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res.FormatText())
+}
+
+func cmdSessions(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var sessions []router.SessionInfo
+	if err := daemon.Call(ctx, *sock, "sessions", nil, &sessions); err != nil {
+		return err
+	}
+	if *asJSON {
+		return printOut(true, sessions, "")
+	}
+	if len(sessions) == 0 {
+		fmt.Println("No active sessions.")
+		return nil
+	}
+	for _, s := range sessions {
+		fmt.Printf("session %d (epoch %d, %s): phase=%s stopped=%t orphans=%d\n",
+			s.ServerID, s.Epoch, s.AdapterID, s.Phase, s.Stopped, s.OrphanDrops)
+	}
+	return nil
+}
+
+func cmdContext(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("context", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	thread := fs.Int64("thread", 0, "virtual thread ID")
+	frame := fs.Int64("frame", 0, "virtual frame ID")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	p := workflow.ContextParams{
+		SessionID: workflow.FlexInt(*session),
+		ThreadID:  workflow.FlexInt(*thread),
+	}
+	if *frame > 0 {
+		fv := workflow.FlexInt(*frame)
+		p.FrameID = &fv
+	}
+	var res workflow.ContextResult
+	if err := daemon.Call(ctx, *sock, "context", p, &res); err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res.FormatText())
+}
+
+func cmdStep(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("step", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	mode := fs.String("mode", "over", "step mode: over, in, or out")
+	full := fs.Bool("full", false, "return full context on stop")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var res workflow.StopResult
+	if err := daemon.Call(ctx, *sock, "step", workflow.StepParams{
+		SessionID:   workflow.FlexInt(*session),
+		Mode:        *mode,
+		FullContext: *full,
+	}, &res); err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res.FormatText())
+}
+
+func cmdContinue(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("continue", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	full := fs.Bool("full", false, "return full context on stop")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var res workflow.StopResult
+	if err := daemon.Call(ctx, *sock, "continue", workflow.ContinueParams{
+		SessionID:   workflow.FlexInt(*session),
+		FullContext: *full,
+	}, &res); err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res.FormatText())
+}
+
+func cmdEval(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	expr := fs.String("expr", "", "expression to evaluate")
+	frame := fs.Int64("frame", 0, "virtual frame ID")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	p := workflow.EvaluateParams{
+		SessionID:  workflow.FlexInt(*session),
+		Expression: *expr,
+	}
+	if *frame > 0 {
+		fv := workflow.FlexInt(*frame)
+		p.FrameID = &fv
+	}
+	var res workflow.EvaluateResult
+	if err := daemon.Call(ctx, *sock, "evaluate", p, &res); err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res.FormatText())
+}
+
+func cmdBP(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("bp", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	file := fs.String("file", "", "source file path")
+	linesRaw := fs.String("lines", "", "comma-separated line numbers")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var lines []int
+	for _, s := range strings.Split(*linesRaw, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("invalid line %q", s)
+		}
+		lines = append(lines, n)
+	}
+	var res workflow.BreakpointsResult
+	if err := daemon.Call(ctx, *sock, "breakpoint", workflow.BreakpointParams{
+		SessionID: workflow.FlexInt(*session),
+		File:      *file,
+		Lines:     lines,
+	}, &res); err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res.FormatText())
+}
+
+func cmdStop(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	session := fs.Int("session", 0, "session ID")
+	detach := fs.Bool("detach", false, "detach without terminating")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var res map[string]string
+	if err := daemon.Call(ctx, *sock, "stop", workflow.StopParams{
+		SessionID: workflow.FlexInt(*session),
+		Detach:    *detach,
+	}, &res); err != nil {
+		return err
+	}
+	return printOut(*asJSON, res, res["message"])
+}
+
+func cmdShutdown(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("shutdown", flag.ContinueOnError)
+	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return daemon.Call(ctx, *sock, "shutdown", nil, nil)
+}

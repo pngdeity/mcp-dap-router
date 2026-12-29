@@ -5,66 +5,64 @@ Where each tier stands. This is a status document: for the *how*, read
 
 ## Tier 0 — foundation
 
-**Done.** Repository scaffolded, module `github.com/pngdeity/mcp-dap-router`
-(Go 1.27), single dependency `github.com/modelcontextprotocol/go-sdk v1.8.0`.
-`go build ./...` and `go test ./...` are clean.
+**Done and verified.** Module `github.com/pngdeity/mcp-dap-router` (Go 1.27),
+dependency `github.com/modelcontextprotocol/go-sdk v1.8.0` (with populated
+`go.sum`). `go build ./...`, `go vet ./...`, and `go test -race ./...` pass.
 
 ## Tier 1 — concurrency modelling (TLA+)
 
-**Two models, both drafted.**
+**Done and verified.** Both models pass all checks in `go run ./tools/verify`:
 
-`spec/lifecycle` models the router's own lifecycle: server spawn, crash,
-termination, request dispatch, response pumping, client disconnect. Its safety
-invariants include `CrossServerIsolation`, the handoff's named requirement that
-a terminated event on server A must not disturb server B. It checks the
-router-side commitment `OutboxDrains` as a liveness property.
-
-`spec/boundary` models a different and more concrete defect: the shell's shared
-DAP client matches responses to requests by sequence number, but a handler's
-"awaiting sequence q" state lives on the Go call stack and is invisible to the
-next handler. The model has three policies (`skip`, `ignore`, `drop`) and shows
-that the defect is reachable, that the orphan state is a real state, and that
-the stated fix makes the defect unreachable. All four boundary runs pass.
-
-**Not attested to by this document:** the lifecycle model's final bounds and
-its full run result. The model is the subject of concurrent work and
-`go run ./tools/verify` currently reports its clean-check run as SKIP. See the model's
-own directory for its current bounds, and `TODO.md` for the open item.
+- `spec/lifecycle` (`lifecycle-clean`): passes all six safety invariants
+  (including `CrossServerIsolation`) and `PROPERTIES OutboxDrains` exhaustively
+  at `MaxServers = 2, MaxHandles = 2, MaxRequests = 1` (199,547 states generated,
+  ~4.5s in TLC).
+- `spec/boundary`: all four runs (`custody-clean`, `custody-defect-reachable`,
+  `custody-orphan-reachable`, `custody-fix-holds`) pass their expected verdicts.
 
 ## Tier 2 — the functional core (Z3)
 
 **Done and verified.** `verify/z3/id_mapping.py` discharges nine obligations
-over the full int32 DAP id domain, all four id kinds, and the full server space:
-injectivity, reversibility, counter monotonicity, cross-kind separation, sign
-safety, epoch retirement, dealloc safety, server isolation, and bounds. Five
-negative controls confirm none of the proofs is vacuous.
+over the full int32 DAP id domain, all four id kinds, and the full server space
+with five negative controls.
 
-The proof is *not* circular: an earlier version asserted injectivity as a
-hypothesis and "proved" the goal by matching that hypothesis against itself.
-The current version derives injectivity from the allocator's mechanism (a
-monotonic counter plus an explicit map) instead. The check that exposed the
-circularity is recorded in `verify/z3/README.md` so it is not reintroduced.
+`internal/core` implements `Table.Virtualize`, `Table.Resolve`,
+`Table.BumpEpoch`, and `Table.ReleaseServer` with mechanical purity enforcement
+(`internal/core/purity_test.go`). `internal/contract` embeds `core.json` and
+verifies compiled constants and behaviors at test time.
 
-`internal/core` implements the allocator these obligations are about:
-`Table.Virtualize`, `Table.Resolve`, `Table.BumpEpoch`, `Table.ReleaseServer`.
-Eleven behavioural tests pass, plus the purity test.
+## Tier 3 — the imperative shell
 
-## Tier 3 — the imperative shell (types)
+**Done and verified.**
 
-**Types done, shell not started.** The generated DAP types are complete: 203
-types from 187 concrete definitions, covering all 108 definitions unreachable
-from the schema root, plus an exhaustive dispatch table of 45 commands and 17
-events. `go vet` is clean.
-
-`internal/shell` is empty. The MCP server, adapter supervisor, central
-connection, and codec are all unimplemented. See `TODO.md`.
-
-## Cross-cutting
-
-**The Tier 2 proof is wired to the implementation.** `core.json` is generated
-by the proof script, embedded via `go:embed` in `internal/contract`, and
-asserted at test time against the constants and behaviours compiled into
-`internal/core`. If the implementation drifts from the model, the tests fail
-rather than the proof quietly becoming irrelevant.
-
-**Nothing is committed.** The repository has no commits yet.
+- **Protocol types (`internal/protocol/dap`):** Fixed `tools/gen-dap-types` so
+  top-level object properties and inline `*Response` bodies are emitted (232
+  types across 192 definitions, including `Message`), optional numeric/bool/struct
+  fields use pointers so `frameId: 0` serializes explicitly, and
+  `LaunchRequestArguments`/`AttachRequestArguments` remain open `map[string]any`.
+  Verified by `internal/protocol/dap/dap_test.go`.
+- **Shell packages (`internal/shell/`):**
+  - `dapwire`: `Content-Length` framing, typed envelope/request/response helpers,
+    mutex-serialized writes.
+  - `adapter`: clean `Spawn(ctx, stderr) (io.ReadWriteCloser, error)` + idempotent
+    `Close()` contract for GDB (14/15 and 16+/18+ launch ordering), Delve
+    (loopback-only TCP), Bash (`shell-debug-adapter` and `vscode-bash-debug`),
+    and `PipeBackend`.
+  - `router`: atomic `pending[seq]` custody transport (`BoundaryCustodyFixed`),
+    single draining reader pump (`OutboxDrains`), per-server epoch/isolation
+    management (`CrossServerIsolation`), best-effort `cancel` on timeout.
+  - `workflow`: shared agent-ergonomic macro-operations (`Launch`, `Attach`,
+    `Core`, `Context`, `Step`, `Continue`, `Pause`, `Evaluate`, `SetBreakpoints`,
+    `SetVariable`, `Info`, `Stop`, `ListSessions`), `FlexInt`, `OutputEvent`
+    capture, and `PresentationHint` formatting.
+  - `mcp`: thin MCP server with session-explicit handlers and write-serialized
+    `SerializedConn` / `NotifyTransport` emitting `notifications/dap/event`.
+  - `daemon`: Unix-socket (`0600`) newline-delimited JSON-RPC 2.0 server and
+    client powering `cmd/dapctl`.
+- **Binaries (`cmd/`):** `cmd/mcp-dap-router` (MCP stdio default + `--daemon`)
+  and `cmd/dapctl`.
+- **Tests:** custody defect/fix regression (`custody_test.go`), cross-server
+  isolation & stale epochs (`isolation_test.go`), hang timeout & crash unblocking
+  (`timeout_test.go`), concurrent MCP frame serialization (`connection_test.go`),
+  Unix-socket round-trip (`daemon_test.go`), and live GDB 18.1 single- and
+  multi-session E2E (`e2e_gdb_test.go`).
