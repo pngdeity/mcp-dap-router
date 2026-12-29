@@ -16,12 +16,12 @@ in three tiers, each with a different tool and a different guarantee.
 
 ## The three tiers
 
-| Tier | Subject | Method | What it proves |
-| --- | --- | --- | --- |
-| 0 | Module scaffold & shell | `go build`, `go test` | The module, router, workflow, MCP/daemon frontends, and tests compile and pass (including real GDB E2E). |
-| 1 | Lifecycle and response custody | TLA+, model-checked by TLC | No deadlock or lost-response race across spawning, crashing, and terminating adapters (`CrossServerIsolation`, `OutboxDrains`); no seq-blind response misrouting (`BoundaryCustodyFixed`). |
-| 2 | The ID translation core | Z3 (SMT) | `(ServerID, DAP_ID) -> VirtualID` is injective and exactly reversible over the full int32 DAP id domain, for all four id kinds, across the whole server space. |
-| 3 | The imperative shell | Schema-generated DAP 1.71.0 types + race/E2E tests | Exhaustive types constrain shape (with pointer optional scalars so `frameId: 0` serializes); tests verify runtime isolation, custody, timeouts, and serialization. |
+| Tier | Subject                        | Method                                             | What it proves                                                                                                                                                                             |
+| ---- | ------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0    | Module scaffold & shell        | `go build`, `go test`                              | The module, router, workflow, MCP/daemon frontends, and tests compile and pass (including real GDB E2E).                                                                                   |
+| 1    | Lifecycle and response custody | TLA+, model-checked by TLC                         | No deadlock or lost-response race across spawning, crashing, and terminating adapters (`CrossServerIsolation`, `OutboxDrains`); no seq-blind response misrouting (`BoundaryCustodyFixed`). |
+| 2    | The ID translation core        | Z3 (SMT)                                           | `(ServerID, DAP_ID) -> VirtualID` is injective and exactly reversible over the full int32 DAP id domain, for all four id kinds, across the whole server space.                             |
+| 3    | The imperative shell           | Schema-generated DAP 1.71.0 types + race/E2E tests | Exhaustive types constrain shape (with pointer optional scalars so `frameId: 0` serializes); tests verify runtime isolation, custody, timeouts, and serialization.                         |
 
 The split follows a *Functional Core, Imperative Shell* discipline: the pure
 logic carries the proofs, and the I/O layer sits strictly under
@@ -112,15 +112,15 @@ from superseded epochs return `core.ErrStaleEpoch` distinctly from
 
 ## Documentation
 
-| Document | Covers |
-| --- | --- |
+| Document                                       | Covers                                                                   |
+| ---------------------------------------------- | ------------------------------------------------------------------------ |
 | [`docs/architecture.md`](docs/architecture.md) | The core/shell split, trust boundaries, why the tiers divide as they do. |
-| [`docs/verification.md`](docs/verification.md) | Running each tier by hand; what each does and does not prove. |
-| [`docs/tiers.md`](docs/tiers.md) | Per-tier status. |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Toolchain setup, and notes for anyone editing the models. |
-| [`TODO.md`](TODO.md) | Remaining future work. |
-| [`verify/z3/README.md`](verify/z3/README.md) | The Tier 2 proof method, its domain, its negative controls. |
+| [`docs/verification.md`](docs/verification.md) | Running each tier by hand; what each does and does not prove.            |
+| [`docs/tiers.md`](docs/tiers.md)               | Per-tier status.                                                         |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md)           | Toolchain setup, and notes for anyone editing the models.                |
+| [`TASKS.md`](TASKS.md)                         | Remaining future work.                                                   |
+| [`verify/z3/README.md`](verify/z3/README.md)   | The Tier 2 proof method, its domain, its negative controls.              |
 
 ## License
 
-Apache License 2.0. See [`LICENSE.md`](LICENSE.md).
+Apache License 2.0. See [`LICENSE`](LICENSE).

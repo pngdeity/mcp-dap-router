@@ -68,17 +68,17 @@ type OutputEntry struct {
 
 // SessionInfo summarizes one managed adapter for inspection.
 type SessionInfo struct {
-	ServerID      core.ServerID `json:"serverId"`
-	Epoch         core.Epoch    `json:"epoch"`
-	AdapterID     string        `json:"adapterId"`
-	Phase         Phase         `json:"phase"`
-	Stopped       bool          `json:"stopped"`
-	StopReason    string        `json:"stopReason,omitempty"`
+	ServerID      core.ServerID  `json:"serverId"`
+	Epoch         core.Epoch     `json:"epoch"`
+	AdapterID     string         `json:"adapterId"`
+	Phase         Phase          `json:"phase"`
+	Stopped       bool           `json:"stopped"`
+	StopReason    string         `json:"stopReason,omitempty"`
 	ThreadVID     core.VirtualID `json:"threadId,omitempty"`
-	LastError     string        `json:"lastError,omitempty"`
-	OrphanDrops   uint64        `json:"orphanDrops"`
-	HasExited     bool          `json:"hasExited"`
-	HasTerminated bool          `json:"hasTerminated"`
+	LastError     string         `json:"lastError,omitempty"`
+	OrphanDrops   uint64         `json:"orphanDrops"`
+	HasExited     bool           `json:"hasExited"`
+	HasTerminated bool           `json:"hasTerminated"`
 }
 
 const (

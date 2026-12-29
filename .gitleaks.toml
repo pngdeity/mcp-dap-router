@@ -1,0 +1,4 @@
+title = "mcp-dap-server-formally-verified secret detection"
+
+[extend]
+useDefault = true

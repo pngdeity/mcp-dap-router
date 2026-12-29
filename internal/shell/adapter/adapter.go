@@ -553,12 +553,12 @@ func (b *BashBackend) AttachArgs(_ int, _ string, _ bool) (map[string]any, error
 
 // PipeBackend wraps an in-memory io.ReadWriteCloser for deterministic tests.
 type PipeBackend struct {
-	RWC                 io.ReadWriteCloser
-	ID                  string
-	LaunchAfterCfg      bool
-	OnClose             func() error
-	mu                  sync.Mutex
-	closed              bool
+	RWC            io.ReadWriteCloser
+	ID             string
+	LaunchAfterCfg bool
+	OnClose        func() error
+	mu             sync.Mutex
+	closed         bool
 }
 
 var _ Backend = (*PipeBackend)(nil)

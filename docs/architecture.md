@@ -46,11 +46,11 @@ different system.
 
 ## The three tiers and why they split that way
 
-| Tier | Artefact | Proves | Mechanism |
-| --- | --- | --- | --- |
-| 1 | `spec/lifecycle`, `spec/boundary` | No deadlock or lost-request race when servers crash, hang, or emit events during a client request | TLA+ model checked by TLC |
-| 2 | `verify/z3/id_mapping.py` | The id translation is injective and exactly reversible | Z3 over the full int32 domain |
-| 3 | `internal/protocol/dap`, `internal/shell` | Nothing; exhaustive types carry the obligation | Generated from the official schemas |
+| Tier | Artefact                                  | Proves                                                                                            | Mechanism                           |
+| ---- | ----------------------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| 1    | `spec/lifecycle`, `spec/boundary`         | No deadlock or lost-request race when servers crash, hang, or emit events during a client request | TLA+ model checked by TLC           |
+| 2    | `verify/z3/id_mapping.py`                 | The id translation is injective and exactly reversible                                            | Z3 over the full int32 domain       |
+| 3    | `internal/protocol/dap`, `internal/shell` | Nothing; exhaustive types carry the obligation                                                    | Generated from the official schemas |
 
 The split follows the shape of the risk. Concurrency defects are about
 *interleavings*, so they need a model checker that explores them. Identifier
@@ -94,6 +94,6 @@ out-of-order response, or discards a sequence without waiting for it, corrupts
 the response-to-request matching for everyone.
 
 This is modelled in `spec/boundary` and is a genuine defect class, distinct
-from the router-level orphans the lifecycle model covers. It is listed in
-`TODO.md` because it is not yet fixed in `internal/shell`, which does not exist
-yet.
+from the router-level orphans the lifecycle model covers. In Tier 3 it is
+prevented by `internal/shell/router`'s explicit `pending[seq]` custody map
+(covered by `custody_test.go`).

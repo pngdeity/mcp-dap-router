@@ -1,11 +1,48 @@
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.settings/
+.project
+.classpath
+*.sublime-workspace
+*.sublime-project
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+secrets.yaml
+secrets.yml
+credentials.json
+
+# Build & artifacts
+*.log
+*.tmp
+*.temp
+# Go
+*.exe
+*.test
+*.out
+vendor/
+
+# --- Everything below this line is yours; template updates never touch it. ---
+
 # Build output
 /bin/
 /dist/
-
-# Go
-*.test
-*.out
-coverage.txt
 
 # Vendored tooling (/bin/ above, ignored). The TLA+ and Apalache jars are large
 # binaries and are re-fetchable; schema/SHA256SUMS pins their checksums, so
@@ -16,7 +53,7 @@ coverage.txt
 **/states/
 *.fp
 
-# Python
+# Python (Tier 2 Z3 verification)
 .venv/
 __pycache__/
 *.pyc
@@ -24,7 +61,7 @@ __pycache__/
 # Node, for any future web UI
 node_modules/
 
-# Agent and secret material. AGENTS.md forbids committing these.
+# Agent and secret material.
 .gemini/
 .agents/
 .secrets/

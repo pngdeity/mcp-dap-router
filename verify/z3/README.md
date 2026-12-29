@@ -4,10 +4,10 @@ handoff.md requires the pure routing core to translate `(ServerID, DAP_ID) -> MC
 and requires that translation to be proved **perfectly injective** (no
 collisions) and **perfectly reversible**. This directory holds that proof.
 
-| File | Role |
-| --- | --- |
+| File            | Role                                                                                                                      |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `id_mapping.py` | The proof. Defines the allocator model, discharges nine obligations, runs five negative controls, and emits the contract. |
-| `core.json` | Generated. The machine-readable record of what was proved, asserted against the implementation by `internal/contract`. |
+| `core.json`     | Generated. The machine-readable record of what was proved, asserted against the implementation by `internal/contract`.    |
 
 Run it:
 
@@ -21,17 +21,17 @@ uv run --with z3-solver verify/z3/id_mapping.py --emit     # prove and write cor
 Nine obligations, each of which must come back `unsat` (no counterexample
 exists). All nine plus all five controls currently pass.
 
-| Obligation | Statement |
-| --- | --- |
-| `counter_monotone` | Virtual ids strictly increase and never reuse 0. |
-| `injective` | Distinct DAP identities receive distinct virtual ids. |
-| `reversible` | `Resolve(Virtualize(x))` returns `x` exactly. |
-| `cross_kind_separated` | Equal ids in different kinds do not collide. |
-| `sign_safe` | Negative int32 sentinels cannot alias positive ids. |
-| `epoch_retired` | A stale handle never names a new object. |
-| `dealloc_safe` | Revoking one handle cannot disturb another. |
-| `server_isolated` | Releasing server A cannot change server B's handles. |
-| `server_bounded` | Server ids stay inside `MaxServers`. |
+| Obligation             | Statement                                             |
+| ---------------------- | ----------------------------------------------------- |
+| `counter_monotone`     | Virtual ids strictly increase and never reuse 0.      |
+| `injective`            | Distinct DAP identities receive distinct virtual ids. |
+| `reversible`           | `Resolve(Virtualize(x))` returns `x` exactly.         |
+| `cross_kind_separated` | Equal ids in different kinds do not collide.          |
+| `sign_safe`            | Negative int32 sentinels cannot alias positive ids.   |
+| `epoch_retired`        | A stale handle never names a new object.              |
+| `dealloc_safe`         | Revoking one handle cannot disturb another.           |
+| `server_isolated`      | Releasing server A cannot change server B's handles.  |
+| `server_bounded`       | Server ids stay inside `MaxServers`.                  |
 
 The domain is the **full int32 DAP id space including both extremes and
 negatives**, all four id kinds, and the full `uint16` server space. The proofs
@@ -68,13 +68,13 @@ A proof is only meaningful if the property can fail. Five controls assert the
 *negation* of a proved property against a deliberately broken allocator and
 require Z3 to report `sat`, i.e. a defect is findable:
 
-| Control | Broken mechanism it models |
-| --- | --- |
-| kind-agnostic allocator admits a collision | dropping `kind` from the key |
-| unsigned widening aliases `-1` onto `0xFFFFFFFF` | widening the id into an unsigned field |
-| a rewinding counter reissues a value | resetting the counter after deallocation |
-| keying without epoch lets a stale handle alias a new object | dropping `epoch` from the key |
-| without tombstones stale and garbage are indistinguishable | deleting bindings instead of tombstoning them |
+| Control                                                     | Broken mechanism it models                    |
+| ----------------------------------------------------------- | --------------------------------------------- |
+| kind-agnostic allocator admits a collision                  | dropping `kind` from the key                  |
+| unsigned widening aliases `-1` onto `0xFFFFFFFF`            | widening the id into an unsigned field        |
+| a rewinding counter reissues a value                        | resetting the counter after deallocation      |
+| keying without epoch lets a stale handle alias a new object | dropping `epoch` from the key                 |
+| without tombstones stale and garbage are indistinguishable  | deleting bindings instead of tombstoning them |
 
 If any control came back `unsat` the corresponding proof would be vacuous, and
 the script exits non-zero.

@@ -2,12 +2,12 @@
 
 ## Prerequisites
 
-| Tool | Version used here | Needed for |
-|---|---|---|
-| Go | 1.27.1 | Tier 0, and the verification driver itself |
-| JDK | 25 | Tier 1 (TLC and Apalache are Java programs) |
-| `uv` | 0.12.20 | Tier 2 (supplies `z3-solver` on demand) |
-| `git` | any | `tools/verify` locates the repo root with `git rev-parse` |
+| Tool  | Version used here | Needed for                                                |
+| ----- | ----------------- | --------------------------------------------------------- |
+| Go    | 1.27.1            | Tier 0, and the verification driver itself                |
+| JDK   | 25                | Tier 1 (TLC and Apalache are Java programs)               |
+| `uv`  | 0.12.20           | Tier 2 (supplies `z3-solver` on demand)                   |
+| `git` | any               | `tools/verify` locates the repo root with `git rev-parse` |
 
 `z3-solver` is **not** a prerequisite: the driver invokes `uv run --with z3-solver`,
 which resolves it into a throwaway environment. `uv` must be on `PATH`, but
@@ -98,8 +98,9 @@ Individual commands, and what each tier does and does not prove, are in
 - **State counts drift.** TLC's exploration order affects the generated count,
   so the expected verdict matters and the state number is informational. If you
   see a different count from the one in `docs/`, check the verdict first.
-- `spec/lifecycle/DapLifecycle.cfg` currently enables a liveness property whose
-  exhaustive check does not terminate at the configured bounds. See `TODO.md`.
+- `spec/lifecycle/DapLifecycle.cfg` checks cleanly with `OutboxDrains` enabled
+  at `MaxServers=2, MaxHandles=2, MaxRequests=1`; larger request bounds require
+  symbolic checking. See `TASKS.md`.
 
 ## Scope
 

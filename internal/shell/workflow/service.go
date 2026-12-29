@@ -226,16 +226,16 @@ func (c *ContextResult) FormatText() string {
 
 // StopResult describes the outcome of Launch, Attach, Core, Step, or Continue.
 type StopResult struct {
-	SessionID   core.ServerID  `json:"sessionId"`
-	Epoch       core.Epoch     `json:"epoch"`
-	AdapterID   string         `json:"adapterId,omitempty"`
-	Reason      string         `json:"reason,omitempty"`
-	Terminated  bool           `json:"terminated,omitempty"`
-	ThreadID    core.VirtualID `json:"threadId,omitempty"`
-	TopFrame    *FrameView     `json:"topFrame,omitempty"`
-	Context     *ContextResult `json:"context,omitempty"`
-	Output      []string       `json:"output,omitempty"`
-	Message     string         `json:"message,omitempty"`
+	SessionID  core.ServerID  `json:"sessionId"`
+	Epoch      core.Epoch     `json:"epoch"`
+	AdapterID  string         `json:"adapterId,omitempty"`
+	Reason     string         `json:"reason,omitempty"`
+	Terminated bool           `json:"terminated,omitempty"`
+	ThreadID   core.VirtualID `json:"threadId,omitempty"`
+	TopFrame   *FrameView     `json:"topFrame,omitempty"`
+	Context    *ContextResult `json:"context,omitempty"`
+	Output     []string       `json:"output,omitempty"`
+	Message    string         `json:"message,omitempty"`
 }
 
 // FormatText renders StopResult concisely.
@@ -342,10 +342,10 @@ func (r *SetVariableResult) FormatText() string {
 }
 
 type sessionMeta struct {
-	mode     string
-	program  string
-	lineBPs  map[string][]int
-	funcBPs  []string
+	mode    string
+	program string
+	lineBPs map[string][]int
+	funcBPs []string
 }
 
 // BackendConfig carries resolved backend options into a BackendFactory.
