@@ -68,3 +68,7 @@ node_modules/
 
 # Temp
 /tmp/
+
+# .NET fixture build intermediates
+testdata/dotnet/**/bin/
+testdata/dotnet/**/obj/
