@@ -4,23 +4,30 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - run: |
-          commits=$(git log --format='%H' origin/main..HEAD)
-          if [ -z "$commits" ]; then
-            echo "No commits to check"
-            exit 0
-          fi
-          unsigned=$(git log --format='%G?' origin/main..HEAD | grep -vc 'G')
-          if [ "$unsigned" -ne 0 ]; then
-            echo "Found $unsigned unsigned commit(s). All commits must be GPG-signed."
-            git log --format='  %h %s (%an) — signature: %G?' origin/main..HEAD
+      - name: Verify all PR commits have verified signatures
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          unverified=$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/commits" \
+            --jq '.[] | select(.commit.verification.verified != true) | "  \(.sha[0:7]) \(.commit.message | split("\n")[0]) (\(.commit.author.name)) — \(.commit.verification.reason)"')
+          if [ -n "$unverified" ]; then
+            echo "Found commit(s) without a GitHub-verified signature:"
+            printf '%s\n' "$unverified"
             exit 1
           fi
-          echo "All commits are GPG-signed."
+          echo "All PR commits have verified signatures."

@@ -17,7 +17,8 @@ if [[ -z "${VERSION}" ]]; then
 fi
 
 COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
-DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+SOURCE_DATE_EPOCH="$(git -C "${ROOT_DIR}" log -1 --format=%ct 2>/dev/null || date -u +%s)"
+DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date -u -r "${SOURCE_DATE_EPOCH}" +"%Y-%m-%dT%H:%M:%SZ")"
 LDFLAGS="-s -w -X github.com/pngdeity/mcp-dap-router/internal/version.Version=${VERSION} -X github.com/pngdeity/mcp-dap-router/internal/version.Commit=${COMMIT} -X github.com/pngdeity/mcp-dap-router/internal/version.Date=${DATE}"
 
 rm -rf "${OUT_DIR}"
@@ -63,7 +64,11 @@ for target in "${TARGETS[@]}"; do
   cp "${ROOT_DIR}/LICENSE" "${STAGE}/LICENSE"
   cp "${ROOT_DIR}/README.md" "${STAGE}/README.md"
 
-  tar -C "${STAGE_ROOT}" -czf "${OUT_DIR}/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
+  if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    tar -C "${STAGE_ROOT}" --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "${ARCHIVE_BASE}" | gzip -n > "${OUT_DIR}/${ARCHIVE_BASE}.tar.gz"
+  else
+    tar -C "${STAGE_ROOT}" -cf - "${ARCHIVE_BASE}" | gzip -n > "${OUT_DIR}/${ARCHIVE_BASE}.tar.gz"
+  fi
 done
 
 (
@@ -90,6 +95,10 @@ sed \
   -e "s/PLACEHOLDER_LINUX_ARM64_SHA256/${LINUX_ARM64_SHA}/" \
   -e "s/PLACEHOLDER_LINUX_AMD64_SHA256/${LINUX_AMD64_SHA}/" \
   "${ROOT_DIR}/packaging/homebrew/mcp-dap-router.rb" > "${OUT_DIR}/mcp-dap-router.rb"
+
+if command -v ruby >/dev/null 2>&1; then
+  ruby -c "${OUT_DIR}/mcp-dap-router.rb" >/dev/null
+fi
 
 echo "packaged release ${TAG} into ${OUT_DIR}:"
 ls -lh "${OUT_DIR}"

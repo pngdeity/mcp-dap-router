@@ -7,55 +7,80 @@ on:
   pull_request:
     branches: [main]
 
-env:
-  GO_VERSION: "1.26"
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: .go-version
           cache: true
       - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          version: latest
+          version: v2.16.0
+      - name: Verify go.mod and go.sum are tidy
+        run: go mod tidy -diff
+      - name: Audit template compliance
+        run: python3 scripts/audit.py
+      - name: Validate Homebrew formula template
+        run: ruby -c packaging/homebrew/mcp-dap-router.rb
 
   test:
     runs-on: ubuntu-latest
-    needs: lint
-    strategy:
-      matrix:
-        go-version: ["1.26"]
-      fail-fast: false
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version-file: .go-version
           cache: true
-      - run: |
+      - name: Install system debuggers and venv support
+        run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gdb lldb python3-venv
           which lldb-dap || ln -sf "$(command -v lldb-dap-21 lldb-dap-20 lldb-dap-19 lldb-dap-18 2>/dev/null | head -n1)" /usr/local/bin/lldb-dap
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0.x"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - name: Install Delve v1.28.0
+      - name: Detect host Python minor version
+        id: pyver
         run: |
-          go install github.com/go-delve/delve/cmd/dlv@v1.28.0
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned debug adapters
+        id: adapters-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            bin/dlv
+            bin/debugpy-venv
+            bin/js-debug
+            bin/netcoredbg
+          key: adapters-${{ runner.os }}-${{ runner.arch }}-py${{ steps.pyver.outputs.version }}-dlv1.28.0-debugpy1.8.23-jsdebug1.151.0-netcoredbg3.2.0-1092
+      - name: Install Delve v1.28.0
+        if: steps.adapters-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p bin
+          GOBIN="$PWD/bin" go install github.com/go-delve/delve/cmd/dlv@v1.28.0
       - name: Install debugpy 1.8.23
+        if: steps.adapters-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p bin
           python3 -m venv bin/debugpy-venv
           bin/debugpy-venv/bin/pip install --no-cache-dir debugpy==1.8.23
       - name: Fetch and verify vscode-js-debug v1.151.0
+        if: steps.adapters-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p bin
           curl -fsSL -o /tmp/js-debug-dap.tar.gz \
@@ -64,6 +89,7 @@ jobs:
           tar -xzf /tmp/js-debug-dap.tar.gz -C bin
           rm -f /tmp/js-debug-dap.tar.gz
       - name: Fetch and verify netcoredbg 3.2.0-1092
+        if: steps.adapters-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p bin
           curl -fsSL -o /tmp/netcoredbg.tar.gz \
@@ -71,10 +97,13 @@ jobs:
           echo "080eb3b2d2152465f599d3b33d1ee6e747794e11cc0a3773ec689f5e5f2c5afa  /tmp/netcoredbg.tar.gz" | sha256sum -c -
           tar -xzf /tmp/netcoredbg.tar.gz -C bin
           rm -f /tmp/netcoredbg.tar.gz
+      - name: Expose repo bin directory on PATH
+        run: echo "$PWD/bin" >> "$GITHUB_PATH"
       - run: go test -race -shuffle=on -count=1 -coverprofile=coverage.out ./...
-      - name: Verify Unix cross-compilation (darwin/arm64, linux/arm64)
+      - name: Verify Unix cross-compilation (darwin/arm64, darwin/amd64, linux/arm64)
         run: |
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/...
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/...
       - uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
@@ -83,42 +112,46 @@ jobs:
 
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: .go-version
+          cache: true
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1
       - uses: securego/gosec@3e309094c05c469c5b2b2c6c07a8514f24a639f0 # v2.31.0
         with:
           args: -severity medium -confidence medium ./...
 
-  tidy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-      - run: go mod tidy
-      - run: git diff --exit-code
-
   release:
     runs-on: ubuntu-latest
-    needs: [test, security, tidy]
+    timeout-minutes: 15
+    needs: [lint, test, security]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: .go-version
+          cache: true
       - name: Build release archives, checksums, and Homebrew formula
-        run: ./scripts/package-release.sh "${GITHUB_REF_NAME}" dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        run: |
+          ./scripts/package-release.sh "${GITHUB_REF_NAME}" dist
+          ruby -c dist/mcp-dap-router.rb
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
           path: dist/
@@ -126,6 +159,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              dist/*.tar.gz dist/SHA256SUMS dist/mcp-dap-router.rb --clobber
+            exit 0
+          fi
           VER="${GITHUB_REF_NAME#v}"
           NOTES="$(awk -v ver="${VER}" '
             $0 ~ "^## \\[" ver "\\]" { found=1; next }
