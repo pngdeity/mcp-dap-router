@@ -23,6 +23,7 @@ import (
 	"github.com/pngdeity/mcp-dap-router/internal/shell/daemon"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
+	"github.com/pngdeity/mcp-dap-router/internal/version"
 )
 
 const defaultClientTimeout = 60 * time.Second
@@ -50,9 +51,15 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
 		usage(stderr)
 		return nil
 	}
+	if sub == "--version" || sub == "-version" || sub == "-v" {
+		_, err := fmt.Fprintf(stdout, "dapctl %s\n", version.Info())
+		return err
+	}
 
 	dispatch := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
 		"daemon":         cmdDaemon,
+		"adapters":       cmdAdapters,
+		"version":        cmdVersion,
 		"launch":         cmdLaunch,
 		"attach":         cmdAttach,
 		"core":           cmdCore,
@@ -94,6 +101,8 @@ func usage(w io.Writer) {
 
 commands:
   daemon          run foreground Unix-socket daemon
+  adapters        check which local debug adapters are installed and ready
+  version         print version information
   launch          start a new debug session (auto-spawns daemon unless --no-autospawn)
   attach          attach to a live process (auto-spawns daemon unless --no-autospawn)
   core            open a post-mortem core dump (auto-spawns daemon unless --no-autospawn)
@@ -260,6 +269,29 @@ func cmdDaemon(ctx context.Context, args []string, _, stderr io.Writer) error {
 	}
 	_, _ = fmt.Fprintf(stderr, "dapctl daemon listening at %s\n", srv.SocketPath())
 	return srv.Serve(sigCtx)
+}
+
+func cmdAdapters(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("adapters", stderr)
+	timeout := fs.Duration("timeout", 15*time.Second, "adapter probe timeout")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := withClientTimeout(ctx, *timeout)
+	defer cancel()
+	res := workflow.ProbeAdapters(ctx)
+	return printOut(stdout, *asJSON, res, res.FormatText())
+}
+
+func cmdVersion(_ context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("version", stderr)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	d := version.Get()
+	return printOut(stdout, *asJSON, d, "dapctl "+version.Info())
 }
 
 func parseEnvFlags(entries []string) (map[string]string, error) {

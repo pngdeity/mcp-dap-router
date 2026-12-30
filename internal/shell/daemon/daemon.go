@@ -365,6 +365,8 @@ func (s *Server) dispatchInspect(ctx context.Context, method string, raw json.Ra
 	case "source":
 		res, err := rpcCall(ctx, raw, s.svc.Source)
 		return res, err, true
+	case "adapters":
+		return s.svc.Adapters(ctx), nil, true
 	case "exception_breakpoints":
 		res, err := rpcCall(ctx, raw, s.svc.SetExceptionBreakpoints)
 		return res, err, true

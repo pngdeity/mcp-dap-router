@@ -88,7 +88,8 @@ verifies compiled constants and behaviors at test time.
     cleanup) with breakpoint inheritance, virtualized `HitBreakpointIDs` and
     `SourceReference` handles (`KindSource`), `FlexInt`, `OutputEvent`
     capture, and `PresentationHint` formatting.
-  - `mcp`: thin MCP server with 22 session-explicit tools, 2 prompts,
+  - `mcp`: thin MCP server with 23 session-explicit tools, 2 prompts, typed
+    `OutputSchema` / `StructuredContent` / `ToolAnnotations` (Code Mode ready),
     per-`ServerSession` ownership isolation (inherited by `startDebugging` child
     sessions via `ownerOf` and recorded on delegated parent bootstrap sessions),
     and write-serialized `SerializedConn` / `NotifyTransport` emitting sanitized
@@ -96,12 +97,14 @@ verifies compiled constants and behaviors at test time.
   - `daemon`: Unix-socket (`0600`) newline-delimited JSON-RPC 2.0 server,
     client (honoring context deadlines), and detached `EnsureRunning` auto-spawn
     helper powering `cmd/dapctl` (`//go:build unix` until after v1.0).
-- **Binaries & skill:** `cmd/mcp-dap-router` (MCP stdio default + `--daemon`),
-  `cmd/dapctl` (full CLI parity with auto-spawn, `--cwd`, `--env`, `--lldb`,
-  `--python`, `--js-debug`, `--node`, remote `attach`, conditional `bp` and
-  `--source-ref`, `source`, `data-bp-info`, `data-bp`, `read-memory`,
-  `--timeout`, `--frame 0` forwarding, `vars`, `restart`), and
-  `skills/dapctl/SKILL.md`.
+- **Binaries, packaging & skill:** `internal/version` (build-time `-ldflags`
+  metadata), `cmd/mcp-dap-router` (MCP stdio default, `--daemon`, `--version`),
+  `cmd/dapctl` (full CLI parity including daemon-free `adapters` preflight and
+  `version`, auto-spawn, `--cwd`, `--env`, `--lldb`, `--python`, `--js-debug`,
+  `--node`, remote `attach`, conditional `bp` and `--source-ref`, `source`,
+  `data-bp-info`, `data-bp`, `read-memory`, `--timeout`, `--frame 0` forwarding,
+  `vars`, `restart`), `scripts/package-release.sh`,
+  `packaging/homebrew/mcp-dap-router.rb`, and `skills/dapctl/SKILL.md`.
 - **Tests:** custody defect/fix & non-blocking reverse-request regression
   (`custody_test.go`), adapter `Env`/remote attach/`lldb-dap`/`debugpy`/
   `js-debug` (`adapter_test.go`), cross-server isolation, event sanitization,

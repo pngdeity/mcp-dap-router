@@ -18,10 +18,10 @@ func TestRunDaemonStartsPingsAndShutsDown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var stderr bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, []string{"--daemon", "--socket", sock}, &stderr)
+		done <- run(ctx, []string{"--daemon", "--socket", sock}, &stdout, &stderr)
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -50,5 +50,15 @@ func TestRunDaemonStartsPingsAndShutsDown(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "listening at") {
 		t.Fatalf("expected listening message on stderr, got %q", stderr.String())
+	}
+}
+
+func TestRunVersionFlag(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if err := run(context.Background(), []string{"--version"}, &stdout, &stderr); err != nil {
+		t.Fatalf("run --version: %v", err)
+	}
+	if !strings.HasPrefix(stdout.String(), "mcp-dap-router ") {
+		t.Fatalf("unexpected --version output: %q", stdout.String())
 	}
 }

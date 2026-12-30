@@ -1768,6 +1768,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) (*ContextResult,
 		SessionID: sid,
 		Epoch:     info.Epoch,
 		ThreadID:  threadVID,
+		Frames:    make([]FrameView, 0, len(stBody.StackFrames)),
 		Output:    formatOutputs(s.router, sid),
 	}
 
@@ -2427,7 +2428,7 @@ func (s *Service) SetBreakpoints(ctx context.Context, p BreakpointParams) (*Brea
 	if err != nil {
 		return nil, err
 	}
-	out := &BreakpointsResult{SessionID: sid}
+	out := &BreakpointsResult{SessionID: sid, Breakpoints: make([]BreakpointView, 0)}
 	if p.SourceReference != 0 {
 		views, err := s.setSourceRefBreakpoints(ctx, sid, caps, p)
 		if err != nil {
@@ -2700,7 +2701,7 @@ func (s *Service) SetExceptionBreakpoints(ctx context.Context, p ExceptionBreakp
 	if err != nil {
 		return nil, err
 	}
-	out := &BreakpointsResult{SessionID: sid}
+	out := &BreakpointsResult{SessionID: sid, Breakpoints: make([]BreakpointView, 0)}
 	if len(resp.Envelope.Body) > 0 {
 		body, derr := dapwire.DecodeBody[dap.SetExceptionBreakpointsResponseBody](resp.Envelope)
 		if derr == nil {
@@ -2963,9 +2964,10 @@ func (s *Service) SetDataBreakpoints(ctx context.Context, p SetDataBreakpointsPa
 	if err != nil {
 		return nil, err
 	}
+	bps := s.virtualizeBreakpointViews(sid, body.Breakpoints)
 	return &BreakpointsResult{
 		SessionID:   sid,
-		Breakpoints: s.virtualizeBreakpointViews(sid, body.Breakpoints),
+		Breakpoints: bps,
 	}, nil
 }
 

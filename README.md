@@ -62,7 +62,7 @@ internal/shell/
   adapter/          GDB, LLDB, Delve, Python (debugpy), Node/TS (js-debug), Bash, .NET, and Pipe backends
   router/           Atomic pending[seq] custody router & multi-server supervisor
   workflow/         Shared macro-operations, VirtualID mapping, source snippets, restart, FlexInt
-  mcp/              Thin MCP server (22 tools, 2 prompts) with session ownership & SerializedConn
+  mcp/              Thin MCP server (23 tools, 2 prompts) with Code Mode schemas & ownership
   daemon/           Unix-socket JSON-RPC 2.0 server, client, and auto-spawn helper (unix)
 cmd/mcp-dap-router/ Single binary: MCP stdio (default) or --daemon mode (unix)
 cmd/dapctl/         Thin CLI frontend driving the shared daemon socket (unix)
@@ -77,20 +77,82 @@ schema/             Pinned upstream schemas, with checksums
 bin/                Vendored TLC and Apalache (git-ignored; see CONTRIBUTING.md)
 ```
 
+## Installation
+
+Unix platforms (`linux`/`darwin`, `amd64`/`arm64`) are supported for v0.1.x.
+
+### GitHub releases (recommended)
+
+Download the archive for your OS/arch and `SHA256SUMS` from the
+[Releases](https://github.com/pngdeity/mcp-dap-router/releases) page, verify the
+checksum, and extract `mcp-dap-router`, `dapctl`, and `skills/dapctl/SKILL.md`:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf mcp-dap-router_<version>_<os>_<arch>.tar.gz
+install -m 0755 mcp-dap-router_<version>_<os>_<arch>/mcp-dap-router ~/.local/bin/
+install -m 0755 mcp-dap-router_<version>_<os>_<arch>/dapctl ~/.local/bin/
+```
+
+### Homebrew formula
+
+Each GitHub Release attaches a rendered `mcp-dap-router.rb` formula with pinned
+SHA256 checksums:
+
+```bash
+curl -fsSLO https://github.com/pngdeity/mcp-dap-router/releases/download/v0.1.0/mcp-dap-router.rb
+brew install ./mcp-dap-router.rb
+```
+
+### Go install (from source)
+
+```bash
+go install github.com/pngdeity/mcp-dap-router/cmd/mcp-dap-router@v0.1.0
+go install github.com/pngdeity/mcp-dap-router/cmd/dapctl@v0.1.0
+```
+
+### Verify installed debug adapters
+
+Debug adapters (`gdb`, `lldb-dap`, `dlv`, `debugpy`, `vscode-js-debug`,
+`netcoredbg`, `shell-debug-adapter`) are external dependencies. Run the
+preflight check (no daemon required):
+
+```bash
+dapctl adapters
+dapctl version
+mcp-dap-router --version
+```
+
+### MCP client config
+
+```json
+{
+  "mcpServers": {
+    "mcp-dap-router": {
+      "command": "mcp-dap-router"
+    }
+  }
+}
+```
+
 ## Frontends
 
 ### MCP stdio server (`mcp-dap-router`)
 
-Exposes 22 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
-`debug_context`, `debug_variables`, `debug_step`, `debug_continue`,
-`debug_pause`, `debug_evaluate`, `debug_breakpoint`, `debug_set_variable`,
-`debug_info`, `debug_source`, `debug_exception_breakpoints`,
-`debug_exception_info`, `debug_disassemble`, `debug_data_breakpoint_info`,
-`debug_data_breakpoints`, `debug_read_memory`, `debug_restart`, `debug_stop`)
-and 2 prompts (`debug-session`, `debug-polyglot`), enforcing per-`ServerSession`
-ownership (including child sessions spawned via `startDebugging` reverse requests)
-and forwarding adapter events as sanitized `notifications/dap/event` frames
-through a write-serialized `mcp.Connection` wrapper.
+Exposes 23 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
+`debug_adapters`, `debug_context`, `debug_variables`, `debug_step`,
+`debug_continue`, `debug_pause`, `debug_evaluate`, `debug_breakpoint`,
+`debug_set_variable`, `debug_info`, `debug_source`,
+`debug_exception_breakpoints`, `debug_exception_info`, `debug_disassemble`,
+`debug_data_breakpoint_info`, `debug_data_breakpoints`, `debug_read_memory`,
+`debug_restart`, `debug_stop`) and 2 prompts (`debug-session`,
+`debug-polyglot`). Every tool publishes JSON `inputSchema` and `outputSchema`,
+returns typed `structuredContent` alongside formatted `TextContent` (for Code
+Mode hosts and chat-mode clients alike), and carries accurate
+`ToolAnnotations`. The server enforces per-`ServerSession` ownership (including
+child sessions spawned via `startDebugging` reverse requests) and forwards
+adapter events as sanitized `notifications/dap/event` frames through a
+write-serialized `mcp.Connection` wrapper.
 
 ### Daemon + `dapctl` CLI
 
@@ -110,10 +172,11 @@ dapctl stop --session 1
 dapctl shutdown
 ```
 
-Full subcommand set: `launch`, `attach`, `core`, `sessions`, `context`, `vars`,
-`step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `source`,
-`exception-bp`, `exception-info`, `disassemble`, `data-bp-info`, `data-bp`,
-`read-memory`, `restart`, `stop`, `shutdown`, `daemon`.
+Full subcommand set: `adapters`, `version`, `launch`, `attach`, `core`,
+`sessions`, `context`, `vars`, `step`, `continue`, `pause`, `eval`, `bp`,
+`set-var`, `info`, `source`, `exception-bp`, `exception-info`, `disassemble`,
+`data-bp-info`, `data-bp`, `read-memory`, `restart`, `stop`, `shutdown`,
+`daemon`.
 
 `launch` accepts repeatable `--env KEY=VALUE` overrides (preserving inherited
 process environment on GDB), `attach` accepts local `--pid` or remote

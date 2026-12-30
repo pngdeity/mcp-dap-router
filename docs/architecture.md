@@ -114,10 +114,20 @@ session's flags via `Info(type="capabilities")` (exposed as `debug_info` and
 `Source` (`debug_source` / `dapctl source`) retrieves virtual, generated, or
 in-memory source text via DAP `source` using the 5th `core.IDKind`
 (`KindSource`), which is session-scoped (surviving `Continue`/`Step` resume
-and retired on `BumpEpoch`/`ReleaseServer`). `Source.SourceReference` values
-are virtualized across router event sanitization, stack frames, breakpoints,
-disassembly locations, and `loadedSources`; breakpoints set against a
-`sourceReference` are intentionally not persisted across `Restart`.
+and retired on `BumpEpoch`/`ReleaseServer`). `Source.SourceReference` values are virtualized across router event
+sanitization, stack frames, breakpoints, disassembly locations, and
+`loadedSources`; breakpoints set against a `sourceReference` are intentionally
+not persisted across `Restart`.
+
+## Code mode readiness
+
+The router intentionally does **not** embed a JS/Python execution sandbox
+inside its `ptrace`-capable static binaries; Code Mode belongs in the host
+harness where multiple MCP servers compose together. Instead, every MCP tool
+in `internal/shell/mcp` registers a concrete typed output struct via
+`mcp.AddTool[In, Out]` (emitting `outputSchema` and `structuredContent`
+alongside formatted `TextContent`) and declares accurate `ToolAnnotations` so
+Code Mode hosts get typed bindings and permission hints out of the box.
 
 ## Reverse requests and child sessions
 

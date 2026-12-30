@@ -532,3 +532,54 @@ func TestCLISourceAndSourceRefBreakpoint(t *testing.T) {
 		t.Fatalf("expected raw source.sourceReference=42 in setBreakpoints, got %#v", st.lastBPSource)
 	}
 }
+
+func TestCLIAdaptersAndVersionWithoutDaemon(t *testing.T) {
+	ctx := context.Background()
+	var stdout, stderr bytes.Buffer
+
+	if err := run(ctx, []string{"adapters"}, &stdout, &stderr); err != nil {
+		t.Fatalf("adapters: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Debug adapters (") {
+		t.Fatalf("unexpected adapters output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := run(ctx, []string{"adapters", "--json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("adapters --json: %v", err)
+	}
+	var res workflow.AdaptersResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("decode adapters json: %v", err)
+	}
+	if res.Total != 7 || len(res.Adapters) != 7 {
+		t.Fatalf("expected 7 adapters in json output, got %+v", res)
+	}
+
+	stdout.Reset()
+	if err := run(ctx, []string{"version"}, &stdout, &stderr); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if !strings.HasPrefix(stdout.String(), "dapctl ") {
+		t.Fatalf("unexpected version output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := run(ctx, []string{"version", "--json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("version --json: %v", err)
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &v); err != nil || v.Version == "" {
+		t.Fatalf("unexpected version json: %q err=%v", stdout.String(), err)
+	}
+
+	stdout.Reset()
+	if err := run(ctx, []string{"--version"}, &stdout, &stderr); err != nil {
+		t.Fatalf("--version: %v", err)
+	}
+	if !strings.HasPrefix(stdout.String(), "dapctl ") {
+		t.Fatalf("unexpected --version output: %q", stdout.String())
+	}
+}

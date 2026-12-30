@@ -9,6 +9,7 @@ Use `dapctl` when you need stateful interactive stepping, live process attach, n
 
 ## Core rules
 
+- **Preflight first:** Run `dapctl adapters` (no daemon required) to see which local backends are installed and ready, with paths, versions, and install hints.
 - **Auto-spawn:** `launch`, `attach`, and `core` automatically start the detached Unix-socket daemon (`0600`) when no socket is listening. Pass `--no-autospawn` if you want to fail fast instead.
 - **VirtualIDs only:** Every `sessionId`, `threadId`, `frameId`, `variablesReference`, `sourceReference`, and breakpoint ID returned by `dapctl` is virtualized and epoch-scoped. Always pass those IDs back verbatim.
 - **JSON piping:** Pass `--json` and pipe through `jq` to extract fields cleanly without flooding context.
@@ -48,4 +49,4 @@ dapctl shutdown
 
 ## Subcommands
 
-`launch`, `attach`, `core`, `sessions`, `context`, `vars`, `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `source`, `exception-bp`, `exception-info`, `disassemble`, `data-bp-info`, `data-bp`, `read-memory`, `restart`, `stop`, `shutdown`, `daemon`.
+`adapters`, `version`, `launch`, `attach`, `core`, `sessions`, `context`, `vars`, `step`, `continue`, `pause`, `eval`, `bp`, `set-var`, `info`, `source`, `exception-bp`, `exception-info`, `disassemble`, `data-bp-info`, `data-bp`, `read-memory`, `restart`, `stop`, `shutdown`, `daemon`.

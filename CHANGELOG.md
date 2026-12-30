@@ -9,8 +9,25 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
 ### Added
 
+- Local adapter preflight discovery (`workflow.ProbeAdapters`,
+  `dapctl adapters`, daemon `adapters` RPC, and MCP `debug_adapters` tool)
+  reporting availability, paths, versions, and install hints for all seven
+  backends without starting a daemon.
+- Build-time version metadata (`internal/version`) populated via `-ldflags`,
+  exposed through `mcp-dap-router --version`, `dapctl version` / `--version`,
+  and MCP `Implementation.Version`.
+- Code Mode MCP readiness across all 23 tools: typed `OutputSchema` inference,
+  populated `StructuredContent` alongside formatted `TextContent`, and
+  `ToolAnnotations` (`ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`,
+  `OpenWorldHint`).
+- Automated Unix release packaging (`scripts/package-release.sh`,
+  `packaging/homebrew/mcp-dap-router.rb`, and tag-triggered GitHub Release job
+  in `.github/workflows/go.yml`) shipping `linux`/`darwin` × `amd64`/`arm64`
+  tarballs, `SHA256SUMS`, and rendered Homebrew formula assets.
 - DAP `source` request support backed by a 5th session-scoped `core.IDKind`
   (`KindSource`, `core.KindCount = 5`) re-proved in Tier 2 Z3 (`22/22` checks)
   and regenerated into `core.json`: virtualizes `Source.SourceReference`
@@ -40,7 +57,7 @@
   `debug_data_breakpoints` / `dapctl data-bp`), memory inspection
   (`debug_read_memory` / `dapctl read-memory` with hex+ASCII dump), and
   `MemoryReference` / `InstructionPointerReference` surfacing across MCP
-  (`21` tools + `2` prompts), daemon RPCs, and `dapctl`.
+  (`23` tools + `2` prompts), daemon RPCs, and `dapctl`.
 - `.NET` / C# backend (`adapter.NetCoreDbgBackend`) using `Samsung/netcoredbg`
   with live `.NET 10` single-session, exception info, and polyglot GDB+`.NET`
   multi-session isolation E2E tests.
@@ -87,3 +104,4 @@
 - Enabled Tier 1 `lifecycle-clean` with `OutboxDrains` liveness in `tools/verify`.
 
 [Unreleased]: https://github.com/pngdeity/mcp-dap-router/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/pngdeity/mcp-dap-router/releases/tag/v0.1.0

@@ -126,9 +126,18 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 	found := make(map[string]bool)
 	for _, tool := range tools.Tools {
 		found[tool.Name] = true
+		if tool.InputSchema == nil {
+			t.Errorf("tool %q missing InputSchema", tool.Name)
+		}
+		if tool.OutputSchema == nil {
+			t.Errorf("tool %q missing OutputSchema (required for Code Mode)", tool.Name)
+		}
+		if tool.Annotations == nil {
+			t.Errorf("tool %q missing Annotations", tool.Name)
+		}
 	}
 	wantTools := []string{
-		"debug_launch", "debug_attach", "debug_core", "debug_sessions",
+		"debug_launch", "debug_attach", "debug_core", "debug_sessions", "debug_adapters",
 		"debug_context", "debug_variables", "debug_step", "debug_continue", "debug_pause",
 		"debug_evaluate", "debug_breakpoint", "debug_set_variable", "debug_info", "debug_source",
 		"debug_exception_breakpoints", "debug_exception_info", "debug_disassemble",
@@ -175,6 +184,27 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 	txt := tc.Text
 	if !strings.Contains(txt, "No active sessions") {
 		t.Fatalf("unexpected debug_sessions output: %q", txt)
+	}
+	if res.StructuredContent == nil {
+		t.Fatal("expected StructuredContent in debug_sessions result")
+	}
+
+	adRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "debug_adapters",
+		Arguments: map[string]any{},
+	})
+	if err != nil || adRes.IsError {
+		t.Fatalf("CallTool debug_adapters failed: res=%+v err=%v", adRes, err)
+	}
+	if len(adRes.Content) == 0 {
+		t.Fatal("expected content in debug_adapters result")
+	}
+	adTC, ok := adRes.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(adTC.Text, "Debug adapters (") {
+		t.Fatalf("unexpected debug_adapters output: %#v", adRes.Content[0])
+	}
+	if adRes.StructuredContent == nil {
+		t.Fatal("expected StructuredContent in debug_adapters result")
 	}
 
 	// Emit a custom notifications/dap/event frame concurrently with a tool call.

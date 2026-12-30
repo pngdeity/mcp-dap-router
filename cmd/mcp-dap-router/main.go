@@ -19,23 +19,29 @@ import (
 	mcpserver "github.com/pngdeity/mcp-dap-router/internal/shell/mcp"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/router"
 	"github.com/pngdeity/mcp-dap-router/internal/shell/workflow"
+	"github.com/pngdeity/mcp-dap-router/internal/version"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stderr); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string, stderr io.Writer) error {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("mcp-dap-router", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	showVersion := fs.Bool("version", false, "print version information and exit")
 	daemonMode := fs.Bool("daemon", false, "run as a Unix-socket JSON-RPC daemon for dapctl instead of MCP stdio")
 	socketPath := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path when --daemon is set")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *showVersion {
+		_, err := fmt.Fprintf(stdout, "mcp-dap-router %s\n", version.Info())
 		return err
 	}
 
