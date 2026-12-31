@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -42,8 +43,42 @@ def load_tasks() -> list[dict[str, Any]]:
     return list(data["tasks"])
 
 
-def setup_task_fixture(task_id: str, workdir: Path) -> tuple[dict[str, str], subprocess.Popen[bytes] | None]:
-    """Create isolated fixture files for task_id. Returns (placeholders, optional live proc)."""
+def expected_c_loop_acc(target_i: int = 37421) -> str:
+    """Exact uint32_t value of acc at line 11 before the update for i == target_i."""
+    acc = 0x13579BDF
+    mask = 0xFFFFFFFF
+    for i in range(50000):
+        if i == target_i:
+            return str(acc)
+        acc = (acc ^ ((acc << 13) & mask)) & mask
+        acc = (acc ^ (acc >> 17)) & mask
+        acc = (acc ^ ((acc << 5) & mask)) & mask
+        acc = (acc + ((i * 2654435761) & mask)) & mask
+    raise AssertionError("target_i out of range")
+
+
+def expected_bun_closure_bias(target_step: int = 3141) -> str:
+    """Exact uint32 value of captured bias at line 6 when step === target_step."""
+    bias = 0x12345678
+    mask = 0xFFFFFFFF
+    for step in range(1, 5001):
+        # Match JS Math.imul(bias ^ step, 0x45d9f3b) + 17 >>> 0
+        x = (bias ^ step) & mask
+        if x >= 0x80000000:
+            x -= 0x100000000
+        bias = (x * 0x45D9F3B + 17) & mask
+        if step == target_step:
+            return str(bias)
+    raise AssertionError("target_step out of range")
+
+
+def setup_task_fixture(
+    task_id: str, workdir: Path
+) -> tuple[dict[str, str], str, subprocess.Popen[bytes] | None]:
+    """Create isolated fixture files for task_id.
+
+    Returns (placeholders, expected_answer, optional live proc).
+    """
     if task_id == "logic-ts-offbyone":
         # Put the off-by-one condition explicitly on line 4 so line number is unambiguous.
         (workdir / "range.ts").write_text(
@@ -65,34 +100,37 @@ def setup_task_fixture(task_id: str, workdir: Path) -> tuple[dict[str, str], sub
             "});\n",
             encoding="utf-8",
         )
-        return {}, None
+        return {}, "4", None
 
     if task_id == "c-loop-corruption":
         src = workdir / "loop.c"
-        # At line 11 with i==37421, acc == 2 * 37421 == 74842.
+        # Non-linear xorshift + multiplicative mix prevents mental arithmetic.
+        # At line 11, acc holds the exact uint32_t state entering iteration i == 37421.
         src.write_text(
             "#include <stdio.h>\n"
             "#include <stdint.h>\n"
             "int main(void) {\n"
-            "    int64_t acc = 0;\n"
+            "    uint32_t acc = 0x13579bdfu;\n"
             "    for (int i = 0; i < 50000; i++) {\n"
-            "        int delta = 2;\n"
-            "        if (i == 49999) {\n"
-            "            delta = 999;\n"
-            "        }\n"
-            "        int64_t snapshot = acc;\n"
-            "        (void)snapshot;\n"
-            "        acc += delta;\n"
+            "        uint32_t next = acc;\n"
+            "        next ^= next << 13;\n"
+            "        next ^= next >> 17;\n"
+            "        next ^= next << 5;\n"
+            "        next += (uint32_t)i * 2654435761u;\n"
+            "        volatile uint32_t snap = acc;\n"
+            "        (void)snap;\n"
+            "        acc = next;\n"
             "    }\n"
-            '    printf("%lld\\n", (long long)acc);\n'
+            '    printf("%u\\n", acc);\n'
             "    return 0;\n"
             "}\n",
             encoding="utf-8",
         )
         subprocess.run(["cc", "-g", "-O0", "-o", str(workdir / "loop"), str(src)], check=True)
-        return {}, None
+        return {}, expected_c_loop_acc(37421), None
 
     if task_id == "live-attach-hang":
+        token = f"TOK-{secrets.token_hex(4).upper()}"
         src = workdir / "hang.c"
         src.write_text(
             "#include <stdio.h>\n"
@@ -102,13 +140,16 @@ def setup_task_fixture(task_id: str, workdir: Path) -> tuple[dict[str, str], sub
             "#include <sys/prctl.h>\n"
             "#endif\n"
             "__attribute__((noinline)) void wait_loop(void) {\n"
-            '    volatile char secret_token[32];\n'
-            "    const char *a = \"ALPHA-\";\n"
-            "    const char *b = \"7941-\";\n"
-            "    const char *c = \"KILO\";\n"
-            "    char buf[32];\n"
-            "    snprintf(buf, sizeof(buf), \"%s%s%s\", a, b, c);\n"
-            "    for (size_t i = 0; i <= strlen(buf); i++) secret_token[i] = buf[i];\n"
+            "    volatile char secret_token[32];\n"
+            "    char buf[32] = {0};\n"
+            "    if (!fgets(buf, sizeof(buf), stdin)) {\n"
+            "        return;\n"
+            "    }\n"
+            "    size_t n = strcspn(buf, \"\\r\\n\");\n"
+            "    buf[n] = '\\0';\n"
+            "    for (size_t i = 0; i <= n; i++) secret_token[i] = buf[i];\n"
+            "    fclose(stdin);\n"
+            '    puts("READY");\n'
             "    while (1) {\n"
             "        sleep(1);\n"
             "    }\n"
@@ -118,7 +159,6 @@ def setup_task_fixture(task_id: str, workdir: Path) -> tuple[dict[str, str], sub
             "    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);\n"
             "#endif\n"
             "    setvbuf(stdout, NULL, _IONBF, 0);\n"
-            '    puts("READY");\n'
             "    wait_loop();\n"
             "    return 0;\n"
             "}\n",
@@ -126,51 +166,53 @@ def setup_task_fixture(task_id: str, workdir: Path) -> tuple[dict[str, str], sub
         )
         bin_path = workdir / "hang"
         subprocess.run(["cc", "-g", "-O0", "-o", str(bin_path), str(src)], check=True)
+        # Remove source so only the live process memory + DWARF debug info remain.
+        src.unlink()
         proc = subprocess.Popen(
             [str(bin_path)],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        assert proc.stdout is not None
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write((token + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        proc.stdin.close()
         ready = proc.stdout.readline().decode("utf-8", errors="replace").strip()
         if ready != "READY":
             proc.terminate()
             raise RuntimeError(f"live-attach-hang did not print READY, got {ready!r}")
         time.sleep(0.1)
-        return {"PID": str(proc.pid)}, proc
+        return {"PID": str(proc.pid)}, token, proc
 
     if task_id == "bun-closure-sourcemap":
-        # With seed=57, initial bias=67; at step==12 after adding 3+6+9+12=30, bias=97.
         (workdir / "closure.ts").write_text(
             "function makeStepper(seed: number) {\n"
-            "  let bias: number = seed + 10;\n"
+            "  let bias: number = seed >>> 0;\n"
             "  return (step: number): number => {\n"
-            "    if (step % 3 === 0) {\n"
-            "      bias += step;\n"
-            "    }\n"
-            "    const value: number = bias + step;\n"
+            "    bias = (Math.imul(bias ^ step, 0x45d9f3b) + 17) >>> 0;\n"
+            "    const value: number = (bias + step) >>> 0;\n"
             "    return value;\n"
             "  };\n"
             "}\n"
-            "const run = makeStepper(57);\n"
+            "const run = makeStepper(0x12345678);\n"
             "let last = 0;\n"
-            "for (let i = 1; i <= 15; i++) {\n"
+            "for (let i = 1; i <= 5000; i++) {\n"
             "  last = run(i);\n"
             "}\n"
             "console.log(last);\n",
             encoding="utf-8",
         )
-        return {}, None
+        return {}, expected_bun_closure_bias(3141), None
 
     raise ValueError(f"unknown task id: {task_id}")
 
 
 def verify_fixture(task: dict[str, Any]) -> None:
     task_id = task["id"]
-    expected = str(task["expected_answer"])
     with tempfile.TemporaryDirectory(prefix=f"bench-verify-{task_id}-") as tmp:
         workdir = Path(tmp)
-        placeholders, proc = setup_task_fixture(task_id, workdir)
+        placeholders, expected, proc = setup_task_fixture(task_id, workdir)
         try:
             if task_id == "logic-ts-offbyone":
                 res = subprocess.run(
@@ -209,6 +251,12 @@ def verify_fixture(task: dict[str, Any]) -> None:
 
             if task_id == "live-attach-hang":
                 pid = placeholders["PID"]
+                # Confirm token is NOT present in workdir files or /proc/<pid>/environ or cmdline.
+                assert not (workdir / "hang.c").exists(), "hang.c should be removed"
+                for p in (Path(f"/proc/{pid}/cmdline"), Path(f"/proc/{pid}/environ")):
+                    if p.exists():
+                        assert expected.encode("utf-8") not in p.read_bytes(), f"token leaked in {p}"
+                # Verify live attach via dapctl probe cleanly detaches and exposes wait_loop.
                 out = subprocess.run(
                     [
                         "dapctl", "probe", "--debugger", "gdb",
@@ -227,7 +275,22 @@ def verify_fixture(task: dict[str, Any]) -> None:
                 assert any("wait_loop" in name for name in frames), (
                     f"expected wait_loop frame in attach probe, got frames={frames}"
                 )
-                print(f"[OK] {task_id}: attached/detached live pid={pid} (frames={frames})")
+                # Confirm GDB can actually read secret_token from wait_loop frame.
+                gdb_out = subprocess.run(
+                    [
+                        "gdb", "-batch", "-p", pid,
+                        "-ex", "frame function wait_loop",
+                        "-ex", "printf \"%s\\n\", (char*)secret_token",
+                        "-ex", "detach",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                assert expected in gdb_out.stdout, (
+                    f"expected secret_token {expected!r} via gdb attach, got {gdb_out.stdout!r}"
+                )
+                print(f"[OK] {task_id}: random token not on disk/env/argv; readable via attach on pid={pid}")
                 return
 
             if task_id == "bun-closure-sourcemap":
@@ -236,8 +299,8 @@ def verify_fixture(task: dict[str, Any]) -> None:
                         "dapctl", "probe", "--debugger", "bun", "--mode", "source",
                         "--cwd", str(workdir),
                         "--path", str(workdir / "closure.ts"),
-                        "--break", f"{workdir / 'closure.ts'}:8",
-                        "--condition", "step === 12",
+                        "--break", f"{workdir / 'closure.ts'}:6",
+                        "--condition", "step === 3141",
                         "--expr", "bias",
                         "--json",
                     ],
@@ -247,8 +310,9 @@ def verify_fixture(task: dict[str, Any]) -> None:
                 )
                 data = json.loads(out.stdout)
                 got = data["evaluations"][0]["result"]
-                assert got == expected, f"expected bias={expected}, got {got!r}"
-                print(f"[OK] {task_id}: dapctl probe bun returned bias={got}")
+                got_int = str(int(float(got)))
+                assert got_int == expected, f"expected bias={expected}, got {got!r}"
+                print(f"[OK] {task_id}: dapctl probe bun returned bias={got} ({got_int})")
                 return
         finally:
             if proc is not None:
@@ -268,9 +332,12 @@ def build_prompt(task: dict[str, Any], arm: str, placeholders: dict[str, str]) -
     )
 
 
-def parse_opencode_json(raw: str) -> tuple[str, dict[str, int]]:
+def parse_opencode_json(raw: str) -> tuple[str, dict[str, int], int, float]:
+    """Parse OpenCode JSONL event stream into (answer, tokens, tool_calls, cost_usd)."""
     text_parts: list[str] = []
-    tokens = {"input": 0, "output": 0, "reasoning": 0}
+    tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+    tool_calls = 0
+    cost_usd = 0.0
     for line in raw.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -279,15 +346,29 @@ def parse_opencode_json(raw: str) -> tuple[str, dict[str, int]]:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        ev_type = ev.get("type")
         part = ev.get("part") or {}
-        if part.get("type") == "text" and isinstance(part.get("text"), str):
+        part_type = part.get("type")
+        if part_type == "text" and isinstance(part.get("text"), str):
             text_parts.append(part["text"])
+        if ev_type == "tool_use" or part_type == "tool":
+            tool_calls += 1
         if isinstance(part.get("tokens"), dict):
-            for k in tokens:
-                val = part["tokens"].get(k)
+            pt = part["tokens"]
+            for k in ("input", "output", "reasoning"):
+                val = pt.get(k)
                 if isinstance(val, int):
                     tokens[k] += val
-    return "\n".join(text_parts).strip(), tokens
+            cache = pt.get("cache")
+            if isinstance(cache, dict):
+                if isinstance(cache.get("read"), int):
+                    tokens["cache_read"] += cache["read"]
+                if isinstance(cache.get("write"), int):
+                    tokens["cache_write"] += cache["write"]
+        cval = part.get("cost")
+        if isinstance(cval, (int, float)):
+            cost_usd += float(cval)
+    return "\n".join(text_parts).strip(), tokens, tool_calls, round(cost_usd, 6)
 
 
 def check_answer(answer: str, expected: str) -> bool:
@@ -304,17 +385,28 @@ def write_scorecard(rows: list[dict[str, Any]], model: str) -> tuple[Path, Path]
     lines = [
         f"# Benchmark Results (`{model}`)",
         "",
-        "| Task | Arm | Pass | Wall (s) | Input tok | Output tok | Answer |",
-        "| ---- | --- | ---- | -------- | --------- | ---------- | ------ |",
+        "| Task | Arm | Pass | Wall (s) | Tools | Input tok | Output tok | Cache read | Cost ($) | Answer |",
+        "| ---- | --- | ---- | -------- | ----- | --------- | ---------- | ---------- | -------- | ------ |",
     ]
     for r in rows:
         ans = r["answer"].replace("\n", " ")[:40]
+        toks = r["tokens"]
         lines.append(
             f"| {r['task']} | {r['arm']} | {'PASS' if r['passed'] else 'FAIL'} | "
-            f"{r['wall_s']:.2f} | {r['tokens']['input']} | {r['tokens']['output']} | `{ans}` |"
+            f"{r['wall_s']:.2f} | {r['tool_calls']} | {toks['input']} | {toks['output']} | "
+            f"{toks['cache_read']} | {r['cost_usd']:.5f} | `{ans}` |"
         )
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return json_path, md_path
+
+
+def cleanup_interactive_daemon() -> None:
+    subprocess.run(
+        ["dapctl", "shutdown"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
 
 
 def main() -> int:
@@ -344,7 +436,10 @@ def main() -> int:
         for t in tasks:
             for arm in args.arm:
                 prompt = build_prompt(t, arm, {"PID": "<pid>"})
-                print(f"opencode run -m {args.model} --format json {json.dumps(prompt)}")
+                print(
+                    f"opencode run --archived --auto -m {args.model} "
+                    f"--format json {json.dumps(prompt)}"
+                )
         return 0
 
     if shutil.which("opencode") is None:
@@ -356,23 +451,34 @@ def main() -> int:
         for arm in args.arm:
             with tempfile.TemporaryDirectory(prefix=f"bench-{t['id']}-{arm}-") as tmp:
                 workdir = Path(tmp)
-                placeholders, proc = setup_task_fixture(t["id"], workdir)
+                placeholders, expected, proc = setup_task_fixture(t["id"], workdir)
                 prompt = build_prompt(t, arm, placeholders)
                 start = time.monotonic()
                 try:
                     env = os.environ.copy()
                     res = subprocess.run(
-                        ["opencode", "run", "-m", args.model, "--format", "json", prompt],
+                        [
+                            "opencode", "run", "--archived", "--auto",
+                            "-m", args.model, "--format", "json", prompt,
+                        ],
                         cwd=workdir,
                         env=env,
                         capture_output=True,
                         text=True,
                         timeout=args.timeout,
                     )
-                    answer, tokens = parse_opencode_json(res.stdout)
+                    answer, tokens, tool_calls, cost_usd = parse_opencode_json(res.stdout)
                 except subprocess.TimeoutExpired:
-                    answer, tokens = "TIMEOUT", {"input": 0, "output": 0, "reasoning": 0}
+                    answer = "TIMEOUT"
+                    tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+                    tool_calls = 0
+                    cost_usd = 0.0
                 finally:
+                    if arm == "interactive":
+                        try:
+                            cleanup_interactive_daemon()
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
                     if proc is not None:
                         proc.terminate()
                         try:
@@ -380,18 +486,24 @@ def main() -> int:
                         except subprocess.TimeoutExpired:
                             proc.kill()
                 wall = time.monotonic() - start
-                passed = check_answer(answer, str(t["expected_answer"]))
+                passed = check_answer(answer, expected)
                 row = {
                     "task": t["id"],
                     "arm": arm,
                     "passed": passed,
                     "wall_s": round(wall, 3),
+                    "tool_calls": tool_calls,
                     "tokens": tokens,
+                    "cost_usd": cost_usd,
                     "answer": answer,
-                    "expected": str(t["expected_answer"]),
+                    "expected": expected,
                 }
                 rows.append(row)
-                print(f"[{'PASS' if passed else 'FAIL'}] {t['id']} / {arm}: {wall:.2f}s answer={answer!r}")
+                print(
+                    f"[{'PASS' if passed else 'FAIL'}] {t['id']} / {arm}: "
+                    f"{wall:.2f}s tools={tool_calls} in={tokens['input']} out={tokens['output']} "
+                    f"cost=${cost_usd:.5f} answer={answer!r}"
+                )
 
     json_path, md_path = write_scorecard(rows, args.model)
     print(f"Wrote {json_path} and {md_path}")

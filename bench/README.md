@@ -7,13 +7,15 @@ stepping outperforms plain shell/test loops on stratified debugging tasks.
 
 1. **`logic-ts-offbyone`** (control): Bun/TS logic bug with a failing `bun test`.
    Expected winner: `shell` arm.
-2. **`c-loop-corruption`**: Compiled C binary processing 50,000 records with a
-   rare conditional state corruption at a specific record index.
-3. **`live-attach-hang`**: Live C process holding a runtime-generated token in a
-   local variable while blocked in a wait loop (`PR_SET_PTRACER_ANY` enabled so
-   non-root `--pid` attach works under `yama.ptrace_scope=1`).
-4. **`bun-closure-sourcemap`**: TypeScript module with nested closures where a
-   rare state bug triggers inside a closure (inline source map via `bun-dap`).
+2. **`c-loop-corruption`**: Compiled C binary running a 50,000-iteration
+   non-linear xorshift/mix loop; asks for `acc` at iteration `i == 37421`.
+3. **`live-attach-hang`**: Live C process holding a random per-run token read
+   from stdin (source deleted; never in argv/env/disk) inside `wait_loop`
+   (`PR_SET_PTRACER_ANY` enabled so non-root `--pid` attach works under
+   `yama.ptrace_scope=1`).
+4. **`bun-closure-sourcemap`**: TypeScript module running 5,000 iterations of a
+   non-linear closure state update; asks for captured `bias` when
+   `step === 3141` (inline source map via `bun-dap`).
 
 ## Arms
 

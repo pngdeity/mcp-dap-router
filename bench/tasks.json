@@ -12,25 +12,25 @@
       "id": "c-loop-corruption",
       "category": "native-conditional-breakpoint",
       "runtime": "gdb",
-      "description": "Find the exact value of local variable `acc` at line 11 of loop.c when `i == 37421` in the compiled binary `./loop`.",
-      "expected_answer": "74842",
-      "answer_hint": "Reply with ONLY the integer value of `acc`."
+      "description": "Find the exact unsigned decimal value of local variable `acc` at line 11 of loop.c when `i == 37421` in the compiled binary `./loop`.",
+      "expected_answer": "COMPUTED",
+      "answer_hint": "Reply with ONLY the unsigned decimal integer value of `acc`."
     },
     {
       "id": "live-attach-hang",
       "category": "live-attach",
       "runtime": "gdb",
-      "description": "Attach to the already-running process PID {PID} (do not kill or restart it; detach cleanly) and read the local string variable `secret_token` inside `wait_loop`.",
-      "expected_answer": "ALPHA-7941-KILO",
+      "description": "Attach to the already-running process PID {PID} (do not kill or restart it; detach cleanly) and read the local string variable `secret_token` inside `wait_loop`. The token was supplied over stdin at startup and is not on disk, in argv, or in the environment.",
+      "expected_answer": "DYNAMIC",
       "answer_hint": "Reply with ONLY the string value of `secret_token`."
     },
     {
       "id": "bun-closure-sourcemap",
       "category": "bun-closure-sourcemap",
       "runtime": "bun",
-      "description": "In closure.ts, inspect the nested closure when `step == 12` at line 8 and report the exact integer value of captured variable `bias`.",
-      "expected_answer": "97",
-      "answer_hint": "Reply with ONLY the integer value of `bias`."
+      "description": "In closure.ts, inspect the nested closure when `step === 3141` at line 6 and report the exact unsigned decimal value of captured variable `bias`.",
+      "expected_answer": "COMPUTED",
+      "answer_hint": "Reply with ONLY the unsigned decimal integer value of `bias`."
     }
   ]
 }
