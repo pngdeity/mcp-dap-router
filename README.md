@@ -81,6 +81,16 @@ bin/                Vendored TLC and Apalache (git-ignored; see CONTRIBUTING.md)
 
 Unix platforms (`linux`/`darwin`, `amd64`/`arm64`) are supported for v0.1.x.
 
+### Quick install (Linux / macOS)
+
+Downloads the latest release tarball, verifies `SHA256SUMS`, installs
+`mcp-dap-router` and `dapctl` into `~/.local/bin`, and symlinks the `dapctl`
+skill for detected OpenCode, Gemini, and `.agents` directories:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pngdeity/mcp-dap-router/main/scripts/install.sh | sh
+```
+
 ### GitHub releases (recommended)
 
 Download the archive for your OS/arch and `SHA256SUMS` from the
