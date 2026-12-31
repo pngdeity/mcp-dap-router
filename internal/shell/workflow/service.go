@@ -63,6 +63,8 @@ type LaunchParams struct {
 	BashAdapterPath string            `json:"bashAdapterPath,omitempty"`
 	NodePath        string            `json:"nodePath,omitempty"`
 	NetCoreDbgPath  string            `json:"netcoredbgPath,omitempty"`
+	BunDAPPath      string            `json:"bunDapPath,omitempty"`
+	BunPath         string            `json:"bunPath,omitempty"`
 }
 
 // AttachParams configures attaching to a live process or remote debug target.
@@ -83,6 +85,8 @@ type AttachParams struct {
 	NodePath       string           `json:"nodePath,omitempty"`
 	Port           string           `json:"port,omitempty"`
 	NetCoreDbgPath string           `json:"netcoredbgPath,omitempty"`
+	BunDAPPath     string           `json:"bunDapPath,omitempty"`
+	BunPath        string           `json:"bunPath,omitempty"`
 }
 
 // CoreParams configures post-mortem core dump debugging.
@@ -734,6 +738,8 @@ type BackendConfig struct {
 	BashAdapterPath string
 	NodePath        string
 	NetCoreDbgPath  string
+	BunDAPPath      string
+	BunPath         string
 }
 
 // BackendFactory constructs an adapter.Backend for a requested session.
@@ -830,7 +836,31 @@ func newJSDebugBackend(cfg BackendConfig) (adapter.Backend, error) {
 	}, nil
 }
 
-// DefaultBackendFactory constructs GDB, LLDB, Delve, Python, Node/TS, Bash, or .NET backends.
+func newBunBackend(cfg BackendConfig) (adapter.Backend, error) {
+	var remoteURL string
+	var inspectPort int
+	if cfg.Mode == "attach" && cfg.ProcessID <= 0 {
+		remoteURL = cfg.RemoteTarget
+		if remoteURL == "" && cfg.Port != "" {
+			p, err := strconv.Atoi(cfg.Port)
+			if err != nil || p <= 0 || p > 65535 {
+				return nil, fmt.Errorf("invalid Bun inspector port %q", cfg.Port)
+			}
+			inspectPort = p
+		}
+	}
+	return &adapter.BunBackend{
+		BunDAPPath:  cfg.BunDAPPath,
+		BunPath:     cfg.BunPath,
+		Cwd:         cfg.Cwd,
+		Env:         cfg.Env,
+		InspectHost: cfg.Host,
+		InspectPort: inspectPort,
+		RemoteURL:   remoteURL,
+	}, nil
+}
+
+// DefaultBackendFactory constructs GDB, LLDB, Delve, Python, Node/TS, Bun, Bash, or .NET backends.
 func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 	name := strings.ToLower(strings.TrimSpace(cfg.Debugger))
 	if name == "" {
@@ -877,8 +907,10 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 			Cwd:            cfg.Cwd,
 			Env:            cfg.Env,
 		}, nil
+	case "bun", "bun-dap":
+		return newBunBackend(cfg)
 	default:
-		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, lldb, delve, python, node, bash, or dotnet)", cfg.Debugger)
+		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, lldb, delve, python, node, bun, bash, or dotnet)", cfg.Debugger)
 	}
 }
 
@@ -939,6 +971,8 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 		BashAdapterPath: p.BashAdapterPath,
 		NodePath:        p.NodePath,
 		NetCoreDbgPath:  p.NetCoreDbgPath,
+		BunDAPPath:      p.BunDAPPath,
+		BunPath:         p.BunPath,
 	}
 	b, err := s.factory(bCfg)
 	if err != nil {
@@ -975,6 +1009,8 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 		NodePath:       p.NodePath,
 		Port:           portStr,
 		NetCoreDbgPath: p.NetCoreDbgPath,
+		BunDAPPath:     p.BunDAPPath,
+		BunPath:        p.BunPath,
 	}
 	b, err := s.factory(bCfg)
 	if err != nil {

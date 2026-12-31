@@ -1,6 +1,6 @@
 ---
 name: dapctl
-description: Interactive, multi-session polyglot debugging (.NET/C#, C/C++/GDB & LLDB, Go/Delve, Python/debugpy, Node.js/TypeScript, Bash) using mcp-dap-router via the zero-context-tax dapctl CLI.
+description: Interactive, multi-session polyglot debugging (.NET/C#, C/C++/GDB & LLDB, Go/Delve, Python/debugpy, Node.js/TypeScript, Bun/bun-dap, Bash) using mcp-dap-router via the zero-context-tax dapctl CLI.
 ---
 
 # `dapctl` — interactive DAP debugging
@@ -45,6 +45,17 @@ dapctl stop --session "$(jq -r .sessionId <<<"$C_JSON")"
 # Session 2 (.NET) remains live and unaffected.
 dapctl stop --session "$(jq -r .sessionId <<<"$CS_JSON")"
 dapctl shutdown
+```
+
+## Bun (`bun test`) example
+
+```bash
+dapctl launch --debugger bun --mode test --cwd "$PWD" \
+  --path src/example.test.ts --break src/example.ts:42 --full --json
+dapctl eval --session 1 --frame <frameId> --expr "used"
+dapctl step --session 1 --mode over --full
+dapctl continue --session 1
+dapctl stop --session 1
 ```
 
 ## Subcommands

@@ -318,7 +318,7 @@ func (s *Server) registerTools() {
 func (s *Server) registerLifecycleTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_launch",
-		Description: "Spawn a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bash, or dotnet/netcoredbg) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
+		Description: "Spawn a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bun/bun-dap, bash, or dotnet/netcoredbg) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
 		Annotations: execAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.LaunchParams) (*mcp.CallToolResult, workflow.StopResult, error) {
 		return s.handleLaunch(ctx, callerFromRequest(req), in)
@@ -326,7 +326,7 @@ func (s *Server) registerLifecycleTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_attach",
-		Description: "Attach a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, or dotnet/netcoredbg) to a live process ID or remote target (host/port/target).",
+		Description: "Attach a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bun/bun-dap, or dotnet/netcoredbg) to a live process ID or remote target (host/port/target).",
 		Annotations: execAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.AttachParams) (*mcp.CallToolResult, workflow.StopResult, error) {
 		return s.handleAttach(ctx, callerFromRequest(req), in)
@@ -350,7 +350,7 @@ func (s *Server) registerLifecycleTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_adapters",
-		Description: "Probe which local debug adapter backends (gdb, lldb, delve, python, node, dotnet, bash) are installed and ready, with paths, versions, and install hints.",
+		Description: "Probe which local debug adapter backends (gdb, lldb, delve, python, node, bun, dotnet, bash) are installed and ready, with paths, versions, and install hints.",
 		Annotations: readOnlyAnnotations(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, workflow.AdaptersResult, error) {
 		return s.handleAdapters(ctx)

@@ -68,7 +68,7 @@ func (*Service) Adapters(ctx context.Context) *AdaptersResult {
 	return ProbeAdapters(ctx)
 }
 
-// ProbeAdapters checks all seven supported DAP backends using the same
+// ProbeAdapters checks all eight supported DAP backends using the same
 // discovery rules as DefaultBackendFactory without mutating state or spawning
 // persistent processes.
 func ProbeAdapters(ctx context.Context) *AdaptersResult {
@@ -81,6 +81,7 @@ func ProbeAdapters(ctx context.Context) *AdaptersResult {
 		probeDelve(ctx),
 		probePython(ctx),
 		probeNode(ctx),
+		probeBun(ctx),
 		probeDotnet(ctx),
 		probeBash(ctx),
 	}
@@ -259,6 +260,47 @@ func probeNode(ctx context.Context) AdapterStatus {
 		return st
 	}
 	st.Path = jsPath
+	st.Available = true
+	return st
+}
+
+func probeBun(ctx context.Context) AdapterStatus {
+	st := AdapterStatus{
+		Name:     "bun",
+		Aliases:  []string{"bun-dap"},
+		Runtimes: "Bun, TypeScript, JavaScript",
+		Install:  "install bun (https://bun.sh) and bun-dap (go install github.com/pngdeity/bun-dap/cmd/bun-dap@latest)",
+		EnvVars:  []string{"BUN_DAP_PATH"},
+	}
+	dapPath, dapErr := adapter.ResolveBunDAPPath("")
+	bunPath, bunErr := exec.LookPath("bun")
+	var vers []string
+	if bunErr == nil {
+		if out, vErr := runProbeOutput(ctx, bunPath, "--version"); vErr == nil {
+			vers = append(vers, "bun "+firstNonEmptyLine(out))
+		}
+	}
+	if dapErr == nil {
+		if out, vErr := runProbeOutput(ctx, dapPath, "--version"); vErr == nil {
+			vers = append(vers, firstNonEmptyLine(out))
+		}
+	}
+	st.Version = strings.Join(vers, ", ")
+	if dapErr != nil && bunErr != nil {
+		st.Error = fmt.Sprintf("bun not found in PATH; %v", dapErr)
+		return st
+	}
+	if bunErr != nil {
+		st.Path = dapPath
+		st.Error = "bun not found in PATH"
+		return st
+	}
+	if dapErr != nil {
+		st.Path = bunPath
+		st.Error = dapErr.Error()
+		return st
+	}
+	st.Path = dapPath
 	st.Available = true
 	return st
 }

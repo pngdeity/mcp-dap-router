@@ -552,8 +552,8 @@ func TestCLIAdaptersAndVersionWithoutDaemon(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
 		t.Fatalf("decode adapters json: %v", err)
 	}
-	if res.Total != 7 || len(res.Adapters) != 7 {
-		t.Fatalf("expected 7 adapters in json output, got %+v", res)
+	if res.Total != 8 || len(res.Adapters) != 8 {
+		t.Fatalf("expected 8 adapters in json output, got %+v", res)
 	}
 
 	stdout.Reset()

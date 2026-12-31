@@ -312,8 +312,8 @@ func parseEnvFlags(entries []string) (map[string]string, error) {
 func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("launch", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
-	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, bash, or dotnet")
-	mode := fs.String("mode", "binary", "launch mode: binary, source, or module")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, bun, bash, or dotnet")
+	mode := fs.String("mode", "binary", "launch mode: binary, source, module, or test")
 	path := fs.String("path", "", "program path (.dll for dotnet)")
 	cwdFlag := fs.String("cwd", "", "working directory for target (defaults to caller cwd)")
 	var envFlags stringSliceFlag
@@ -334,6 +334,8 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	bashBinary := fs.String("bash-binary", "", "path to shell-debug-adapter executable")
 	bashAdapter := fs.String("bash-adapter", "", "path to vscode-bash-debug out/bashDebug.js")
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
+	bunDAP := fs.String("bun-dap", "", "path to bun-dap executable")
+	bunPath := fs.String("bun", "", "path to bun executable")
 	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -384,6 +386,8 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		BashBinaryPath:  *bashBinary,
 		BashAdapterPath: *bashAdapter,
 		NetCoreDbgPath:  *netcoredbg,
+		BunDAPPath:      *bunDAP,
+		BunPath:         *bunPath,
 	}, &res)
 	if err != nil {
 		return err
@@ -394,7 +398,7 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("attach", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
-	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, or dotnet")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, bun, or dotnet")
 	pid := fs.Int("pid", 0, "process ID")
 	host := fs.String("host", "", "remote debug server host")
 	port := fs.String("port", "", "remote debug server port")
@@ -409,6 +413,8 @@ func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	jsDebugPath := fs.String("js-debug", "", "path to vscode-js-debug dapDebugServer.js")
 	nodePath := fs.String("node", "", "path to node executable")
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
+	bunDAP := fs.String("bun-dap", "", "path to bun-dap executable")
+	bunPath := fs.String("bun", "", "path to bun executable")
 	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -438,6 +444,8 @@ func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		JSDebugPath:    *jsDebugPath,
 		NodePath:       *nodePath,
 		NetCoreDbgPath: *netcoredbg,
+		BunDAPPath:     *bunDAP,
+		BunPath:        *bunPath,
 	}, &res)
 	if err != nil {
 		return err

@@ -442,3 +442,60 @@ func TestLLDBDebugpyAndJSDebugBackends(t *testing.T) {
 		t.Fatalf("unexpected JSDebug child backend: %#v", jsChildRaw)
 	}
 }
+
+func TestBunBackendArgsAndResolution(t *testing.T) {
+	b := &BunBackend{BunPath: "/usr/bin/bun", Env: map[string]string{"FOO": "bar"}}
+	if b.AdapterID() != "bun" || b.LaunchAfterConfiguration() || b.CoreRequestType() != "launch" {
+		t.Fatalf("unexpected BunBackend metadata")
+	}
+	if _, err := b.LaunchArgs("module", "/app.ts", false, nil); err == nil {
+		t.Fatal("expected unsupported mode error for bun")
+	}
+	srcArgs, err := b.LaunchArgs("source", "/tmp/work/app.ts", true, []string{"--flag"})
+	if err != nil {
+		t.Fatalf("LaunchArgs source: %v", err)
+	}
+	if srcArgs["program"] != "/tmp/work/app.ts" || srcArgs["cwd"] != "/tmp/work" || srcArgs["runtime"] != "/usr/bin/bun" || srcArgs["stopOnEntry"] != true {
+		t.Fatalf("unexpected source LaunchArgs: %#v", srcArgs)
+	}
+	if _, hasMode := srcArgs["mode"]; hasMode {
+		t.Fatalf("expected source mode omitted so bun-dap auto-detects tests: %#v", srcArgs)
+	}
+	if env, ok := srcArgs["env"].(map[string]string); !ok || env["FOO"] != "bar" {
+		t.Fatalf("unexpected BunBackend env: %#v", srcArgs["env"])
+	}
+
+	testArgs, err := b.LaunchArgs("test", "/tmp/work/a.test.ts", false, nil)
+	if err != nil || testArgs["mode"] != "test" {
+		t.Fatalf("unexpected test LaunchArgs: %#v err=%v", testArgs, err)
+	}
+
+	if _, err := b.AttachArgs(1234, "", false); err == nil {
+		t.Fatal("expected error when attaching to Bun by PID without URL/port")
+	}
+	wsAttach, err := (&BunBackend{RemoteURL: "ws://127.0.0.1:6499/abc"}).AttachArgs(0, "", true)
+	if err != nil || wsAttach["url"] != "ws://127.0.0.1:6499/abc" || wsAttach["stopOnEntry"] != true {
+		t.Fatalf("unexpected ws AttachArgs: %#v err=%v", wsAttach, err)
+	}
+	hpAttach, err := (&BunBackend{RemoteURL: "127.0.0.1:6500"}).AttachArgs(0, "", false)
+	if err != nil || hpAttach["host"] != "127.0.0.1" || hpAttach["port"] != 6500 {
+		t.Fatalf("unexpected host:port AttachArgs: %#v err=%v", hpAttach, err)
+	}
+	portAttach, err := (&BunBackend{InspectPort: 6501}).AttachArgs(0, "", false)
+	if err != nil || portAttach["host"] != "127.0.0.1" || portAttach["port"] != 6501 {
+		t.Fatalf("unexpected InspectPort AttachArgs: %#v err=%v", portAttach, err)
+	}
+	if _, err := b.CoreArgs("/app.ts", "/core"); err == nil {
+		t.Fatal("expected core error for bun")
+	}
+
+	got, err := ResolveBunDAPPath("/custom/bun-dap")
+	if err != nil || got != "/custom/bun-dap" {
+		t.Fatalf("ResolveBunDAPPath explicit: %q %v", got, err)
+	}
+	t.Setenv("BUN_DAP_PATH", "/env/bun-dap")
+	got, err = ResolveBunDAPPath("")
+	if err != nil || got != "/env/bun-dap" {
+		t.Fatalf("ResolveBunDAPPath env: %q %v", got, err)
+	}
+}

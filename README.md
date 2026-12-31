@@ -9,9 +9,9 @@ sharing one core and imperative shell:
   agents and human terminal workflows.
 
 Supports GDB (14+/16+/18+), LLDB (`lldb-dap`), Delve, Python (`debugpy`),
-Node.js/TypeScript (`vscode-js-debug`), Bash, and `.NET` (`netcoredbg`). Its
-concurrency and identity logic are additionally model-checked with TLA+
-(TLC + Apalache) and proved with Z3 as part of CI.
+Node.js/TypeScript (`vscode-js-debug`), Bun (`bun-dap`), Bash, and `.NET`
+(`netcoredbg`). Its concurrency and identity logic are additionally
+model-checked with TLA+ (TLC + Apalache) and proved with Z3 as part of CI.
 
 Per-tier detail is in [`docs/tiers.md`](docs/tiers.md).
 
@@ -59,7 +59,7 @@ internal/contract/  Conformance bridge: embeds core.json and asserts internal/co
 internal/protocol/  Generated DAP 1.71.0 types (232 types) and dispatch tables
 internal/shell/
   dapwire/          Content-Length framing & typed envelope codec
-  adapter/          GDB, LLDB, Delve, Python (debugpy), Node/TS (js-debug), Bash, .NET, and Pipe backends
+  adapter/          GDB, LLDB, Delve, Python (debugpy), Node/TS (js-debug), Bun (bun-dap), Bash, .NET, and Pipe backends
   router/           Atomic pending[seq] custody router & multi-server supervisor
   workflow/         Shared macro-operations, VirtualID mapping, source snippets, restart, FlexInt
   mcp/              Thin MCP server (23 tools, 2 prompts) with Code Mode schemas & ownership

@@ -56,6 +56,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
       - name: Detect host Python minor version
         id: pyver
         run: |
@@ -69,12 +72,18 @@ jobs:
             bin/debugpy-venv
             bin/js-debug
             bin/netcoredbg
-          key: adapters-${{ runner.os }}-${{ runner.arch }}-py${{ steps.pyver.outputs.version }}-dlv1.28.0-debugpy1.8.23-jsdebug1.151.0-netcoredbg3.2.0-1092
+            bin/bun-dap
+          key: adapters-${{ runner.os }}-${{ runner.arch }}-py${{ steps.pyver.outputs.version }}-dlv1.28.0-debugpy1.8.23-jsdebug1.151.0-netcoredbg3.2.0-1092-bundap-b347ec9
       - name: Install Delve v1.28.0
         if: steps.adapters-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p bin
           GOBIN="$PWD/bin" go install github.com/go-delve/delve/cmd/dlv@v1.28.0
+      - name: Install bun-dap (pinned commit)
+        if: steps.adapters-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p bin
+          GOBIN="$PWD/bin" go install github.com/pngdeity/bun-dap/cmd/bun-dap@b347ec99b7eac0edeaca842d71375d0e486a303c
       - name: Install debugpy 1.8.23
         if: steps.adapters-cache.outputs.cache-hit != 'true'
         run: |
