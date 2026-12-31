@@ -1,8 +1,8 @@
 //go:build unix
 
 // Package daemon exposes workflow.Service over a private Unix domain socket
-// using newline-delimited JSON-RPC 2.0, enabling the zero-context-tax dapctl CLI
-// to drive the exact same verified router engine as the MCP frontend.
+// using newline-delimited JSON-RPC 2.0, enabling the dapctl CLI to drive the
+// same router engine as the MCP frontend.
 package daemon
 
 import (
@@ -37,10 +37,11 @@ func DefaultSocketPath() string {
 
 // Request is one newline-delimited JSON-RPC 2.0 request frame.
 type Request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      int64           `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+	JSONRPC   string          `json:"jsonrpc"`
+	ID        int64           `json:"id"`
+	Method    string          `json:"method"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	TimeoutMS int64           `json:"timeout_ms,omitempty"`
 }
 
 // Response is one newline-delimited JSON-RPC 2.0 response frame.
@@ -243,7 +244,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			_ = enc.Encode(Response{JSONRPC: "2.0", Error: &RPCError{Code: -32700, Message: err.Error()}})
 			continue
 		}
-		res, rpcErr := s.dispatch(ctx, req.Method, req.Params)
+		res, rpcErr := s.dispatchRequest(ctx, req)
 		resp := Response{JSONRPC: "2.0", ID: req.ID}
 		if rpcErr != nil {
 			resp.Error = rpcErr
@@ -263,6 +264,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 	}
+}
+
+func (s *Server) dispatchRequest(ctx context.Context, req Request) (any, *RPCError) {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if req.TimeoutMS > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
+	return s.dispatch(reqCtx, req.Method, req.Params)
 }
 
 func decodeParams[T any](raw json.RawMessage) (T, error) {
@@ -304,6 +315,9 @@ func (s *Server) dispatchLifecycle(ctx context.Context, method string, raw json.
 		return map[string]string{"status": "shutting_down"}, nil, true
 	case "sessions":
 		return s.svc.ListSessions(), nil, true
+	case "probe":
+		res, err := rpcCall(ctx, raw, s.svc.Probe)
+		return res, err, true
 	case "launch":
 		res, err := rpcCall(ctx, raw, s.svc.Launch)
 		return res, err, true
@@ -402,8 +416,17 @@ func Call(ctx context.Context, socketPath, method string, params, out any) error
 		return fmt.Errorf("connect daemon %s: %w", socketPath, err)
 	}
 	defer func() { _ = conn.Close() }()
+	var timeoutMS int64
 	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return context.DeadlineExceeded
+		}
 		_ = conn.SetDeadline(dl)
+		timeoutMS = rem.Milliseconds()
+		if timeoutMS < 1 {
+			timeoutMS = 1
+		}
 	}
 
 	var rawParams json.RawMessage
@@ -414,7 +437,7 @@ func Call(ctx context.Context, socketPath, method string, params, out any) error
 		}
 		rawParams = b
 	}
-	req := Request{JSONRPC: "2.0", ID: 1, Method: method, Params: rawParams}
+	req := Request{JSONRPC: "2.0", ID: 1, Method: method, Params: rawParams, TimeoutMS: timeoutMS}
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return err
 	}

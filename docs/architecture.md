@@ -148,6 +148,35 @@ spawned child session (`vscode-js-debug`) also implement `DelegatingBackend`:
 sessions must be stopped and relaunched, and `Stop` tears down the parent
 bootstrap process once its last child session exits.
 
+## One-shot `probe` vs interactive daemon
+
+`workflow.Service.Probe` exposes a single-shot inspection lifecycle: launch,
+attach, or open a core dump; install breakpoints or exception filters before
+`configurationDone`; wait for the first stop; capture bounded stack frames,
+source snippet, scopes/variables (capped at `MaxVarsPerScope`, reporting clipped
+scopes in `TruncatedScopes`), optional `exceptionInfo`, and optional expression
+evaluations (isolated per expression); and unconditionally stop or detach before
+returning.
+
+In `cmd/dapctl`, `dapctl probe` runs **in-process** by default (no daemon
+spawned and no persistent socket state). Passing `--socket <path>` routes the
+probe through the Unix-socket daemon (`"probe"` JSON-RPC method), and MCP
+exposes the same operation as `debug_probe`.
+
+## Daemon deadline propagation & per-thread stops
+
+`daemon.Request` carries an optional `timeout_ms` field derived from the
+caller's `ctx.Deadline()`, and `daemon.Server.dispatchRequest` wraps each
+request in its own `context.WithTimeout` so `--timeout` values both below and
+above `workflow`'s 30s `defaultOpTimeout` apply accurately.
+
+In `internal/shell/router`, `managedServer` tracks stopped threads individually
+(`stoppedThreads map[core.DAPID]threadStopState`) rather than collapsing stop
+state to a single boolean. When a `ContinuedEvent` (or `ContinueResponse`)
+reports `allThreadsContinued: false`, only that thread is cleared, and live
+`KindFrame`/`KindVariable` handles are tombstoned only once no threads remain
+stopped.
+
 ## Environment and remote attach
 
 `LaunchParams.Env` applies per-session environment overrides across all

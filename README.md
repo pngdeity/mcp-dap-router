@@ -1,17 +1,25 @@
 # mcp-dap-router
 
-A multi-session Debug Adapter Protocol (DAP) router with two thin frontends
-sharing one core and imperative shell:
+A multi-session Debug Adapter Protocol (DAP) router with a one-shot inspection
+CLI, an interactive daemonized CLI, and an optional MCP server sharing one core
+and imperative shell:
 
-- **`cmd/mcp-dap-router`** — MCP stdio server (with serialized
+- **`cmd/dapctl`** — CLI client offering one-shot `dapctl probe` snapshots
+  (in-process, no daemon required) and interactive Unix-socket daemon workflows.
+- **`cmd/mcp-dap-router`** — optional MCP stdio server (with serialized
   `notifications/dap/event` emission) and `--daemon --socket <path>` mode.
-- **`cmd/dapctl`** — zero-context-tax Unix-socket CLI client for shell-capable
-  agents and human terminal workflows.
 
-Supports GDB (14+/16+/18+), LLDB (`lldb-dap`), Delve, Python (`debugpy`),
-Node.js/TypeScript (`vscode-js-debug`), Bun (`bun-dap`), Bash, and `.NET`
-(`netcoredbg`). Its concurrency and identity logic are additionally
-model-checked with TLA+ (TLC + Apalache) and proved with Z3 as part of CI.
+Built for the narrow band of bugs where test-and-log loops fall short: native
+crashes, tight-loop conditional breakpoints, live process attach, and managed
+runtimes without standalone debug CLIs (`.NET` via `netcoredbg`, Bun via
+`bun-dap`). Supports GDB (14+/16+/18+), LLDB (`lldb-dap`), Delve, Python
+(`debugpy`), Node.js/TypeScript (`vscode-js-debug`), Bun (`bun-dap`), Bash, and
+`.NET` (`netcoredbg`).
+
+Its pure ID allocator is proved with Z3 and its abstract lifecycle/custody
+models are checked with TLA+ (TLC + Apalache). The imperative shell, workflow
+layer, and upstream debug adapters are **tested, not proved** — relying on Go
+`-race`, fault-injection, and live E2E suites.
 
 Per-tier detail is in [`docs/tiers.md`](docs/tiers.md).
 
@@ -62,11 +70,12 @@ internal/shell/
   adapter/          GDB, LLDB, Delve, Python (debugpy), Node/TS (js-debug), Bun (bun-dap), Bash, .NET, and Pipe backends
   router/           Atomic pending[seq] custody router & multi-server supervisor
   workflow/         Shared macro-operations, VirtualID mapping, source snippets, restart, FlexInt
-  mcp/              Thin MCP server (23 tools, 2 prompts) with Code Mode schemas & ownership
+  mcp/              Thin MCP server (24 tools, 2 prompts) with Code Mode schemas & ownership
   daemon/           Unix-socket JSON-RPC 2.0 server, client, and auto-spawn helper (unix)
 cmd/mcp-dap-router/ Single binary: MCP stdio (default) or --daemon mode (unix)
-cmd/dapctl/         Thin CLI frontend driving the shared daemon socket (unix)
-skills/dapctl/      Zero-context-tax SKILL.md for shell-capable agents
+cmd/dapctl/         CLI frontend: one-shot `probe` + interactive daemon client (unix)
+skills/dapctl/      Concise SKILL.md for shell-capable agents
+bench/              Reproducible falsification benchmark harness (shell vs probe vs interactive)
 testdata/c/         Minimal C fixtures for real GDB single/multi-session E2E tests
 testdata/go/        Minimal Go fixture for live Delve E2E tests
 testdata/dotnet/    Minimal .NET 10 fixture for live netcoredbg & polyglot E2E tests
@@ -149,10 +158,10 @@ mcp-dap-router --version
 
 ### MCP stdio server (`mcp-dap-router`)
 
-Exposes 23 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_sessions`,
-`debug_adapters`, `debug_context`, `debug_variables`, `debug_step`,
-`debug_continue`, `debug_pause`, `debug_evaluate`, `debug_breakpoint`,
-`debug_set_variable`, `debug_info`, `debug_source`,
+Exposes 24 tools (`debug_launch`, `debug_attach`, `debug_core`, `debug_probe`,
+`debug_sessions`, `debug_adapters`, `debug_context`, `debug_variables`,
+`debug_step`, `debug_continue`, `debug_pause`, `debug_evaluate`,
+`debug_breakpoint`, `debug_set_variable`, `debug_info`, `debug_source`,
 `debug_exception_breakpoints`, `debug_exception_info`, `debug_disassemble`,
 `debug_data_breakpoint_info`, `debug_data_breakpoints`, `debug_read_memory`,
 `debug_restart`, `debug_stop`) and 2 prompts (`debug-session`,
@@ -164,12 +173,24 @@ child sessions spawned via `startDebugging` reverse requests) and forwards
 adapter events as sanitized `notifications/dap/event` frames through a
 write-serialized `mcp.Connection` wrapper.
 
-### Daemon + `dapctl` CLI
+### One-shot `dapctl probe` + interactive daemon CLI
 
-`dapctl launch`, `attach`, and `core` automatically spawn the detached
-Unix-socket daemon (`0600`) when no socket is listening (opt out with
-`--no-autospawn`). See [`skills/dapctl/SKILL.md`](skills/dapctl/SKILL.md) for
-zero-context-tax agent usage.
+For single-stop state inspection, start with **`dapctl probe`** — it runs
+in-process (no daemon spawned), launches/attaches/opens a core dump, sets
+breakpoints or exception filters, captures bounded frames/snippet/locals and
+optional `--expr` evaluations, and always stops or detaches before exiting:
+
+```bash
+dapctl probe --debugger gdb --mode binary --path ./loop \
+  --break loop.c:5 --condition "i == 42" --expr i --expr acc --json
+dapctl probe --debugger bun --mode test --cwd "$PWD" \
+  --path src/example.test.ts --break src/example.ts:42 --expr used --json
+```
+
+When you need multi-step interactive exploration, `dapctl launch`, `attach`, and
+`core` automatically spawn the detached Unix-socket daemon (`0600`) when no
+socket is listening (opt out with `--no-autospawn`). See
+[`skills/dapctl/SKILL.md`](skills/dapctl/SKILL.md) for agent usage guidelines.
 
 ```bash
 dapctl launch --debugger dotnet --mode binary --path ./app/MyApp.dll --break Program.cs:28 --full
@@ -182,27 +203,37 @@ dapctl stop --session 1
 dapctl shutdown
 ```
 
-Full subcommand set: `adapters`, `version`, `launch`, `attach`, `core`,
+Full subcommand set: `probe`, `adapters`, `version`, `launch`, `attach`, `core`,
 `sessions`, `context`, `vars`, `step`, `continue`, `pause`, `eval`, `bp`,
 `set-var`, `info`, `source`, `exception-bp`, `exception-info`, `disassemble`,
 `data-bp-info`, `data-bp`, `read-memory`, `restart`, `stop`, `shutdown`,
 `daemon`.
 
-`launch` accepts repeatable `--env KEY=VALUE` overrides (preserving inherited
-process environment on GDB), `attach` accepts local `--pid` or remote
-`--host`/`--port`/`--target`, and `bp` supports `--condition`,
+`launch` and `probe` accept repeatable `--env KEY=VALUE` overrides (preserving
+inherited process environment on GDB), `attach` and `probe` accept local
+`--pid` or remote `--host`/`--port`/`--target`, and `bp` supports `--condition`,
 `--hit-condition`, and `--log-message` (capability-gated).
 
 Client-side path flags resolve against the caller's cwd (or `--cwd` on
-`launch`), RPC calls default to `--timeout 60s`, and Unix (`linux`/`darwin`)
+`launch`/`probe`), RPC calls default to `--timeout 60s` (propagated end-to-end
+into the daemon rather than clamped to 30s), and Unix (`linux`/`darwin`)
 platforms are targeted until after v1.0.
 
-Every ID crossing either frontend boundary (including `notifications/dap/event`
-bodies) is a `core.VirtualID`. Stale handles from superseded epochs return
-`core.ErrStaleEpoch` distinctly from `core.ErrUnknownID`.
+`sessionId` is a `core.ServerID` (stable across `restart`). Handle IDs crossing
+either frontend boundary (`threadId`, `frameId`, `variablesReference`,
+`sourceReference`, breakpoint IDs, and event body IDs) are virtualized
+`core.VirtualID`s scoped to the session's `epoch`. Stale handles from
+superseded epochs return `core.ErrStaleEpoch` distinctly from
+`core.ErrUnknownID`.
 
 ## Known limitations
 
+- **Upstream adapter boundaries:** DAP adapters are third-party software with
+  their own bugs and licensing constraints. For `.NET`, Microsoft's `vsdbg` is
+  restricted to Microsoft products so this project uses Samsung's `netcoredbg`.
+  For Node/TS, `vscode-js-debug` uses a multi-session reverse-request design
+  tailored to VS Code. For Bun, `bun-dap` is a compatibility shim until Bun
+  ships a standalone DAP binary.
 - **`lifecycle-clean` & `lifecycle-apalache` bounds:** TLC checks all safety
   invariants and `OutboxDrains` exhaustively at
   `MaxServers = 2, MaxHandles = 2, MaxRequests = 1`. Apalache checks safety
@@ -213,7 +244,8 @@ bodies) is a `core.VirtualID`. Stale handles from superseded epochs return
   model-to-code gap, but TLC/Apalache check the TLA+ models rather than the Go
   runtime directly.
 - **Tier 2 bounds:** The Z3 transition-system proof covers the pure
-  counter-and-map algebra, not concurrency (see [`verify/z3/README.md`](verify/z3/README.md)).
+  counter-and-map algebra, not concurrency or upstream adapter behavior (see
+  [`verify/z3/README.md`](verify/z3/README.md)).
 
 ## Documentation
 

@@ -166,6 +166,9 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 				case "configurationDone":
 					sendResp(env.Seq, env.Command, nil)
 					sendEvent("stopped", map[string]any{"reason": "entry", "threadId": 1})
+				case "continue":
+					sendResp(env.Seq, env.Command, map[string]any{"allThreadsContinued": true})
+					sendEvent("stopped", map[string]any{"reason": "breakpoint", "threadId": 1})
 				case "stackTrace":
 					sendResp(env.Seq, env.Command, map[string]any{
 						"stackFrames": []map[string]any{{
@@ -191,8 +194,19 @@ func startTestDaemon(t *testing.T) (string, *fakeState, func()) {
 					})
 				case "variables":
 					sendResp(env.Seq, env.Command, map[string]any{
-						"variables": []map[string]any{{"name": "count", "value": "99", "type": "int", "variablesReference": 0}},
+						"variables": []map[string]any{
+							{"name": "count", "value": "99", "type": "int", "variablesReference": 0},
+							{"name": "extra", "value": "100", "type": "int", "variablesReference": 0},
+						},
 					})
+				case "evaluate":
+					var req struct {
+						Arguments struct {
+							Expression string `json:"expression"`
+						} `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					sendResp(env.Seq, env.Command, map[string]any{"result": "eval:" + req.Arguments.Expression, "type": "string"})
 				case "disconnect":
 					sendResp(env.Seq, env.Command, nil)
 					return
@@ -581,5 +595,50 @@ func TestCLIAdaptersAndVersionWithoutDaemon(t *testing.T) {
 	}
 	if !strings.HasPrefix(stdout.String(), "dapctl ") {
 		t.Fatalf("unexpected --version output: %q", stdout.String())
+	}
+}
+
+func TestCLIProbeViaSocketAndExpressions(t *testing.T) {
+	sock, st, cleanup := startTestDaemon(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	var stdout, stderr bytes.Buffer
+
+	if err := run(ctx, []string{
+		"probe", "--socket", sock, "--no-autospawn",
+		"--path", "/tmp/prog", "--break", "/tmp/a.c:10",
+		"--condition", "i == 42", "--expr", "count+1",
+		"--max-vars", "1", "--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("probe: %v (stderr=%s)", err, stderr.String())
+	}
+	var res workflow.ProbeResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("decode probe json: %v (raw=%s)", err, stdout.String())
+	}
+	if res.Mode != "launch" || len(res.Frames) != 1 {
+		t.Fatalf("unexpected probe result: %+v", res)
+	}
+	if len(res.Scopes) != 1 || len(res.Scopes[0].Variables) != 1 || len(res.TruncatedScopes) != 1 || res.TruncatedScopes[0] != "Locals" {
+		t.Fatalf("expected truncated Locals scope (max-vars=1), got scopes=%+v truncated=%v", res.Scopes, res.TruncatedScopes)
+	}
+	if len(res.Evaluations) != 1 || res.Evaluations[0].Result != "eval:count+1" {
+		t.Fatalf("unexpected probe evaluations: %+v", res.Evaluations)
+	}
+	st.mu.Lock()
+	bps := st.lastLineBPs
+	st.mu.Unlock()
+	if len(bps) != 1 || bps[0]["condition"] != "i == 42" {
+		t.Fatalf("expected condition applied to probe breakpoint, got %#v", bps)
+	}
+
+	// Probe must leave 0 active sessions on the daemon.
+	stdout.Reset()
+	if err := run(ctx, []string{"sessions", "--socket", sock, "--json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("sessions after probe: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != "[]" {
+		t.Fatalf("expected 0 active sessions after probe, got %s", stdout.String())
 	}
 }

@@ -72,3 +72,6 @@ node_modules/
 # .NET fixture build intermediates
 testdata/dotnet/**/bin/
 testdata/dotnet/**/obj/
+
+# Benchmark run outputs
+bench/results/

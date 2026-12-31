@@ -341,6 +341,14 @@ func (s *Server) registerLifecycleTools() {
 	})
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
+		Name:        "debug_probe",
+		Description: "One-shot headless inspection: launch, attach, or open a core dump, apply breakpoints or exception filters, wait for first stop, capture bounded stack/scopes/locals and optional expression evaluations, and always stop or detach before returning.",
+		Annotations: execAnnotations(true),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in workflow.ProbeParams) (*mcp.CallToolResult, workflow.ProbeResult, error) {
+		return s.handleProbe(ctx, in)
+	})
+
+	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_sessions",
 		Description: "List all active DAP adapter sessions, their lifecycle phase, epoch, stop state, and dropped orphan response count.",
 		Annotations: readOnlyAnnotations(),
@@ -417,7 +425,7 @@ func (s *Server) registerInspectTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_evaluate",
 		Description: "Evaluate an expression in a virtualized frame (explicitly preserving 0-based backend frame IDs such as GDB frame 0).",
-		Annotations: configAnnotations(false),
+		Annotations: execAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.EvaluateParams) (*mcp.CallToolResult, workflow.EvaluateResult, error) {
 		return s.handleEvaluate(ctx, callerFromRequest(req), in)
 	})
@@ -573,6 +581,14 @@ func (s *Server) handleCore(ctx context.Context, c caller, in workflow.CoreParam
 		return nil, workflow.StopResult{}, err
 	}
 	s.recordOwner(res.SessionID, c)
+	return textResult(res.FormatText()), *res, nil
+}
+
+func (s *Server) handleProbe(ctx context.Context, in workflow.ProbeParams) (*mcp.CallToolResult, workflow.ProbeResult, error) {
+	res, err := s.svc.Probe(ctx, in)
+	if err != nil {
+		return nil, workflow.ProbeResult{}, err
+	}
 	return textResult(res.FormatText()), *res, nil
 }
 

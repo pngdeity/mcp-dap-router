@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -307,5 +308,108 @@ func TestCallHonorsContextDeadline(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("Call ignored context deadline; took %v", elapsed)
+	}
+}
+
+type blockingSpawnBackend struct {
+	id      string
+	onSpawn func(ctx context.Context) error
+}
+
+func (b *blockingSpawnBackend) AdapterID() string              { return b.id }
+func (b *blockingSpawnBackend) CoreRequestType() string        { return "launch" }
+func (b *blockingSpawnBackend) LaunchAfterConfiguration() bool { return false }
+func (b *blockingSpawnBackend) LaunchArgs(string, string, bool, []string) (map[string]any, error) {
+	return map[string]any{}, nil
+}
+func (b *blockingSpawnBackend) AttachArgs(int, string, bool) (map[string]any, error) {
+	return map[string]any{}, nil
+}
+func (b *blockingSpawnBackend) CoreArgs(string, string) (map[string]any, error) {
+	return map[string]any{}, nil
+}
+func (b *blockingSpawnBackend) Spawn(ctx context.Context, _ io.Writer) (io.ReadWriteCloser, error) {
+	if err := b.onSpawn(ctx); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("unexpected nil rwc")
+}
+func (b *blockingSpawnBackend) Close() error { return nil }
+
+func TestDaemonPropagatesClientDeadline(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "deadline.sock")
+	var (
+		mu              sync.Mutex
+		observedRem     time.Duration
+		observedHadDead bool
+		canceledShort   = make(chan struct{}, 1)
+		callCount       atomic.Int32
+	)
+	factory := func(workflow.BackendConfig) (adapter.Backend, error) {
+		n := callCount.Add(1)
+		return &blockingSpawnBackend{
+			id: "deadline-test",
+			onSpawn: func(ctx context.Context) error {
+				if n == 1 {
+					<-ctx.Done()
+					canceledShort <- struct{}{}
+					return ctx.Err()
+				}
+				if dl, ok := ctx.Deadline(); ok {
+					mu.Lock()
+					observedHadDead = true
+					observedRem = time.Until(dl)
+					mu.Unlock()
+				}
+				return errors.New("done-long")
+			},
+		}, nil
+	}
+
+	srv := New(workflow.New(router.New(), factory), sock)
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(srvCtx) }()
+
+	// (a) Short client deadline (250ms) cancels server-side Spawn promptly.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer shortCancel()
+	start := time.Now()
+	err := Call(shortCtx, sock, "launch", workflow.LaunchParams{Mode: "binary", Path: "/tmp/hang"}, nil)
+	if err == nil {
+		t.Fatal("expected error for short deadline launch")
+	}
+	if time.Since(start) > 1500*time.Millisecond {
+		t.Fatalf("short deadline took too long: %v", time.Since(start))
+	}
+	select {
+	case <-canceledShort:
+	case <-time.After(time.Second):
+		t.Fatal("server-side Spawn context was not canceled by short client deadline")
+	}
+
+	// (b) Long client deadline (45s) reaches server without being clamped to 30s defaultOpTimeout.
+	longCtx, longCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer longCancel()
+	_ = Call(longCtx, sock, "launch", workflow.LaunchParams{Mode: "binary", Path: "/tmp/long"}, nil)
+	mu.Lock()
+	hadDead, rem := observedHadDead, observedRem
+	mu.Unlock()
+	if !hadDead {
+		t.Fatal("expected server-side Spawn to observe a deadline")
+	}
+	if rem <= 35*time.Second {
+		t.Fatalf("expected remaining deadline > 35s (not clamped to 30s defaultOpTimeout), got %v", rem)
+	}
+
+	_ = Call(context.Background(), sock, "shutdown", nil, nil)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not shut down cleanly")
 	}
 }

@@ -1,7 +1,7 @@
 //go:build unix
 
-// Command dapctl is a thin, zero-context-tax CLI client driving the shared
-// mcp-dap-router Unix-socket daemon.
+// Command dapctl is a CLI client for one-shot debug snapshots (`probe`) and
+// interactive sessions over the shared mcp-dap-router Unix-socket daemon.
 package main
 
 import (
@@ -60,6 +60,7 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
 		"daemon":         cmdDaemon,
 		"adapters":       cmdAdapters,
 		"version":        cmdVersion,
+		"probe":          cmdProbe,
 		"launch":         cmdLaunch,
 		"attach":         cmdAttach,
 		"core":           cmdCore,
@@ -100,6 +101,7 @@ func usage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `usage: dapctl <command> [flags]
 
 commands:
+  probe           one-shot snapshot (launch/attach/core, break, capture, exit cleanly)
   daemon          run foreground Unix-socket daemon
   adapters        check which local debug adapters are installed and ready
   version         print version information
@@ -307,6 +309,143 @@ func parseEnvFlags(entries []string) (map[string]string, error) {
 		out[item[:idx]] = item[idx+1:]
 	}
 	return out, nil
+}
+
+func parseProbeFlags(args []string, stderr io.Writer) (params workflow.ProbeParams, sock string, useDaemon, noAutoSpawn, asJSON bool, timeout time.Duration, err error) {
+	fs := newFlagSet("probe", stderr)
+	sockFlag := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path (runs in-process when omitted)")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, bun, bash, or dotnet")
+	mode := fs.String("mode", "binary", "launch mode: binary, source, module, or test")
+	path := fs.String("path", "", "program path (.dll for dotnet)")
+	coreFile := fs.String("core", "", "core dump file path")
+	cwdFlag := fs.String("cwd", "", "working directory for target (defaults to caller cwd)")
+	var envFlags stringSliceFlag
+	fs.Var(&envFlags, "env", "environment variable override KEY=VALUE (repeatable)")
+	progArgs := fs.String("args", "", "comma-separated program arguments")
+	var repeatArgs stringSliceFlag
+	fs.Var(&repeatArgs, "arg", "program argument (repeatable; preserves commas)")
+	pid := fs.Int("pid", 0, "process ID for attach mode")
+	host := fs.String("host", "", "remote debug server host")
+	port := fs.String("port", "", "remote debug server port")
+	target := fs.String("target", "", "remote debug target (e.g. host:port)")
+	breaks := fs.String("break", "", "comma-separated file:line or function breakpoints")
+	condition := fs.String("condition", "", "optional condition applied to --break specs")
+	hitCondition := fs.String("hit-condition", "", "optional hit condition applied to --break specs")
+	var excFilters stringSliceFlag
+	fs.Var(&excFilters, "exception-filter", "exception breakpoint filter (repeatable)")
+	stopEntry := fs.Bool("stop-on-entry", false, "stop at program entry")
+	var exprs stringSliceFlag
+	fs.Var(&exprs, "expr", "expression to evaluate at stop (repeatable)")
+	maxFrames := fs.Int("max-frames", 10, "maximum stack frames to capture")
+	maxVars := fs.Int("max-vars", 50, "maximum variables per scope to capture")
+	gdbPath := fs.String("gdb", "", "path to gdb executable")
+	lldbPath := fs.String("lldb", "", "path to lldb-dap executable")
+	delvePath := fs.String("delve", "", "path to dlv executable")
+	pythonPath := fs.String("python", "", "path to python interpreter with debugpy")
+	jsDebugPath := fs.String("js-debug", "", "path to vscode-js-debug dapDebugServer.js")
+	nodePath := fs.String("node", "", "path to node executable")
+	bashBinary := fs.String("bash-binary", "", "path to shell-debug-adapter executable")
+	bashAdapter := fs.String("bash-adapter", "", "path to vscode-bash-debug out/bashDebug.js")
+	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
+	bunDAP := fs.String("bun-dap", "", "path to bun-dap executable")
+	bunPath := fs.String("bun", "", "path to bun executable")
+	timeoutFlag := fs.Duration("timeout", defaultClientTimeout, "probe timeout")
+	noAutoSpawnFlag := fs.Bool("no-autospawn", false, "do not auto-start daemon when --socket is set")
+	asJSONFlag := fs.Bool("json", false, "output JSON")
+
+	if err = fs.Parse(args); err != nil {
+		return params, "", false, false, false, 0, err
+	}
+	envMap, err := parseEnvFlags(envFlags)
+	if err != nil {
+		return params, "", false, false, false, 0, err
+	}
+	cwd := *cwdFlag
+	if cwd == "" {
+		cwd = callerCwd()
+	} else if !filepath.IsAbs(cwd) {
+		cwd = resolveClientPath(callerCwd(), cwd)
+	}
+	bps, err := parseBreaks(cwd, *breaks)
+	if err != nil {
+		return params, "", false, false, false, 0, err
+	}
+	if *condition != "" || *hitCondition != "" {
+		for i := range bps {
+			if *condition != "" {
+				bps[i].Condition = *condition
+			}
+			if *hitCondition != "" {
+				bps[i].HitCondition = *hitCondition
+			}
+		}
+	}
+	launchArgs := splitCSV(*progArgs)
+	if len(repeatArgs) > 0 {
+		launchArgs = append([]string(nil), repeatArgs...)
+	}
+
+	params = workflow.ProbeParams{
+		Debugger:         *debugger,
+		Mode:             *mode,
+		Path:             resolveClientPath(cwd, *path),
+		CoreFilePath:     resolveClientPath(cwd, *coreFile),
+		Cwd:              cwd,
+		Env:              envMap,
+		Args:             launchArgs,
+		ProcessID:        workflow.FlexInt(*pid),
+		Host:             *host,
+		Port:             *port,
+		Target:           *target,
+		Breakpoints:      bps,
+		ExceptionFilters: append([]string(nil), excFilters...),
+		StopOnEntry:      *stopEntry,
+		Expressions:      append([]string(nil), exprs...),
+		MaxFrames:        workflow.FlexInt(*maxFrames),
+		MaxVarsPerScope:  workflow.FlexInt(*maxVars),
+		GDBPath:          *gdbPath,
+		LLDBPath:         *lldbPath,
+		DelvePath:        *delvePath,
+		PythonPath:       *pythonPath,
+		JSDebugPath:      *jsDebugPath,
+		NodePath:         *nodePath,
+		BashBinaryPath:   *bashBinary,
+		BashAdapterPath:  *bashAdapter,
+		NetCoreDbgPath:   *netcoredbg,
+		BunDAPPath:       *bunDAP,
+		BunPath:          *bunPath,
+	}
+	return params, *sockFlag, flagWasSet(fs, "socket"), *noAutoSpawnFlag, *asJSONFlag, *timeoutFlag, nil
+}
+
+func cmdProbe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	params, sock, useDaemon, noAutoSpawn, asJSON, timeout, err := parseProbeFlags(args, stderr)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := withClientTimeout(ctx, timeout)
+	defer cancel()
+
+	var res *workflow.ProbeResult
+	if useDaemon {
+		if err := maybeAutoSpawn(ctx, sock, noAutoSpawn); err != nil {
+			return err
+		}
+		var out workflow.ProbeResult
+		if err := daemon.Call(ctx, sock, "probe", params, &out); err != nil {
+			return err
+		}
+		res = &out
+	} else {
+		r := router.New()
+		defer r.CloseAll(context.Background())
+		svc := workflow.New(r, nil)
+		res, err = svc.Probe(ctx, params)
+		if err != nil {
+			return err
+		}
+	}
+	return printOut(stdout, asJSON, res, res.FormatText())
 }
 
 func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) error {

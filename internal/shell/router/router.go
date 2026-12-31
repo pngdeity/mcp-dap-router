@@ -118,6 +118,11 @@ type sequencedEvent struct {
 	raw json.RawMessage
 }
 
+type threadStopState struct {
+	reason string
+	vid    core.VirtualID
+}
+
 type managedServer struct {
 	id      core.ServerID
 	backend adapter.Backend
@@ -134,38 +139,41 @@ type managedServer struct {
 	pending     map[int32]chan ResponseFrame
 	orphanDrops atomic.Uint64
 
-	mu            sync.Mutex
-	parentID      core.ServerID
-	epoch         core.Epoch
-	phase         Phase
-	capabilities  dap.Capabilities
-	lastErr       string
-	stopped       bool
-	stopReason    string
-	stoppedDAP    core.DAPID
-	stoppedVID    core.VirtualID
-	hasStoppedDAP bool
-	hasExited     bool
-	hasTerminated bool
-	outputs       []OutputEntry
-	events        []sequencedEvent
-	eventSeq      uint64
-	eventNotify   chan struct{}
-	done          chan struct{}
-	stopOnce      sync.Once
+	mu             sync.Mutex
+	parentID       core.ServerID
+	epoch          core.Epoch
+	phase          Phase
+	capabilities   dap.Capabilities
+	lastErr        string
+	stopped        bool
+	stopReason     string
+	stoppedDAP     core.DAPID
+	stoppedVID     core.VirtualID
+	hasStoppedDAP  bool
+	hasGlobalStop  bool
+	stoppedThreads map[core.DAPID]threadStopState
+	hasExited      bool
+	hasTerminated  bool
+	outputs        []OutputEntry
+	events         []sequencedEvent
+	eventSeq       uint64
+	eventNotify    chan struct{}
+	done           chan struct{}
+	stopOnce       sync.Once
 }
 
 func newManagedServer(r *Router, id core.ServerID, epoch core.Epoch, b adapter.Backend, rwc io.ReadWriteCloser) *managedServer {
 	s := &managedServer{
-		id:          id,
-		epoch:       epoch,
-		phase:       PhaseConfiguring,
-		backend:     b,
-		conn:        dapwire.NewConn(rwc),
-		router:      r,
-		pending:     make(map[int32]chan ResponseFrame),
-		eventNotify: make(chan struct{}),
-		done:        make(chan struct{}),
+		id:             id,
+		epoch:          epoch,
+		phase:          PhaseConfiguring,
+		backend:        b,
+		conn:           dapwire.NewConn(rwc),
+		router:         r,
+		pending:        make(map[int32]chan ResponseFrame),
+		stoppedThreads: make(map[core.DAPID]threadStopState),
+		eventNotify:    make(chan struct{}),
+		done:           make(chan struct{}),
 	}
 	go s.pump()
 	return s
@@ -361,12 +369,70 @@ func (s *managedServer) currentStop() (stopped bool, reason string, threadDAP co
 	return s.stopped, s.stopReason, s.stoppedDAP, s.hasStoppedDAP, s.stoppedVID
 }
 
-func (s *managedServer) markContinued() {
-	s.mu.Lock()
+func (s *managedServer) clearAllStopsLocked() {
+	clear(s.stoppedThreads)
+	s.hasGlobalStop = false
 	s.stopped = false
 	s.stopReason = ""
+	s.stoppedDAP = 0
+	s.stoppedVID = 0
+	s.hasStoppedDAP = false
+}
+
+func (s *managedServer) syncStoppedSummaryLocked() {
+	if len(s.stoppedThreads) == 0 {
+		if !s.hasGlobalStop {
+			s.stopped = false
+			s.stopReason = ""
+			s.stoppedDAP = 0
+			s.stoppedVID = 0
+			s.hasStoppedDAP = false
+		}
+		return
+	}
+	s.stopped = true
+	if s.hasStoppedDAP {
+		if st, ok := s.stoppedThreads[s.stoppedDAP]; ok {
+			s.stopReason = st.reason
+			s.stoppedVID = st.vid
+			return
+		}
+	}
+	var (
+		bestID core.DAPID
+		bestSt threadStopState
+		found  bool
+	)
+	for tid, st := range s.stoppedThreads {
+		if !found || tid < bestID {
+			bestID = tid
+			bestSt = st
+			found = true
+		}
+	}
+	s.stoppedDAP = bestID
+	s.stoppedVID = bestSt.vid
+	s.stopReason = bestSt.reason
+	s.hasStoppedDAP = true
+}
+
+func (s *managedServer) markContinued() {
+	s.markThreadContinued(0, true)
+}
+
+func (s *managedServer) markThreadContinued(tid core.DAPID, allThreads bool) {
+	s.mu.Lock()
+	if allThreads {
+		s.clearAllStopsLocked()
+	} else {
+		delete(s.stoppedThreads, tid)
+		s.syncStoppedSummaryLocked()
+	}
+	stillStopped := s.stopped
 	s.mu.Unlock()
-	_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
+	if !stillStopped {
+		_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
+	}
 }
 
 // pump is the sole reader goroutine for this adapter. It ALWAYS drains the
@@ -487,6 +553,7 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 					threadVID = vid
 				}
 				s.mu.Lock()
+				s.stoppedThreads[tid] = threadStopState{reason: body.Reason, vid: threadVID}
 				s.stopped = true
 				s.stopReason = body.Reason
 				s.stoppedDAP = tid
@@ -495,6 +562,7 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 				s.mu.Unlock()
 			} else {
 				s.mu.Lock()
+				s.hasGlobalStop = true
 				s.stopped = true
 				s.stopReason = body.Reason
 				s.mu.Unlock()
@@ -502,11 +570,20 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 		}
 
 	case dap.EventNameContinuedEvent:
+		body, ok := typedBody.(*dap.ContinuedEventBody)
+		singleThread := ok && body != nil && body.AllThreadsContinued != nil && !*body.AllThreadsContinued
 		s.mu.Lock()
-		s.stopped = false
-		s.stopReason = ""
+		if singleThread {
+			delete(s.stoppedThreads, core.DAPID(body.ThreadId))
+			s.syncStoppedSummaryLocked()
+		} else {
+			s.clearAllStopsLocked()
+		}
+		stillStopped := s.stopped
 		s.mu.Unlock()
-		_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
+		if !stillStopped {
+			_ = s.router.TombstoneKinds(s.id, core.KindFrame, core.KindVariable)
+		}
 
 	case dap.EventNameInvalidatedEvent:
 		if body, ok := typedBody.(*dap.InvalidatedEventBody); ok {
@@ -532,7 +609,7 @@ func (s *managedServer) handleEvent(env dapwire.Envelope, raw json.RawMessage) {
 	case dap.EventNameTerminatedEvent:
 		s.mu.Lock()
 		s.hasTerminated = true
-		s.stopped = false
+		s.clearAllStopsLocked()
 		s.mu.Unlock()
 
 	case dap.EventNameExitedEvent:
@@ -721,7 +798,7 @@ func (s *managedServer) handleReadFailure(err error) {
 	if !wasStopped {
 		s.phase = PhaseCrashed
 		s.lastErr = err.Error()
-		s.stopped = false
+		s.clearAllStopsLocked()
 	}
 	prev := s.eventNotify
 	s.eventNotify = make(chan struct{})
@@ -997,6 +1074,18 @@ func (r *Router) MarkContinued(serverID core.ServerID) error {
 	return nil
 }
 
+// MarkThreadContinued updates stopped state after a continue response. When
+// allThreads is false, only threadDAP is resumed and frames/variables are
+// tombstoned only once no threads remain stopped.
+func (r *Router) MarkThreadContinued(serverID core.ServerID, threadDAP core.DAPID, allThreads bool) error {
+	srv, err := r.server(serverID)
+	if err != nil {
+		return err
+	}
+	srv.markThreadContinued(threadDAP, allThreads)
+	return nil
+}
+
 // CurrentStop returns the last observed stop state for serverID.
 func (r *Router) CurrentStop(serverID core.ServerID) (stopped bool, reason string, threadDAP core.DAPID, hasThread bool, threadVID core.VirtualID, err error) {
 	srv, err := r.server(serverID)
@@ -1069,10 +1158,7 @@ func (r *Router) BumpEpoch(serverID core.ServerID) (core.Epoch, error) {
 	}
 	srv.mu.Lock()
 	srv.epoch = epoch
-	srv.stopped = false
-	srv.stopReason = ""
-	srv.stoppedVID = 0
-	srv.hasStoppedDAP = false
+	srv.clearAllStopsLocked()
 	srv.mu.Unlock()
 	return epoch, nil
 }

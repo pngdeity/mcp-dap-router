@@ -134,10 +134,20 @@ func TestMCPServerEndToEndAndToolList(t *testing.T) {
 		}
 		if tool.Annotations == nil {
 			t.Errorf("tool %q missing Annotations", tool.Name)
+		} else if tool.Name == "debug_evaluate" {
+			if tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint {
+				t.Errorf("debug_evaluate must set DestructiveHint=true, got %+v", tool.Annotations)
+			}
+			if tool.Annotations.ReadOnlyHint {
+				t.Errorf("debug_evaluate must set ReadOnlyHint=false, got %+v", tool.Annotations)
+			}
+			if tool.Annotations.IdempotentHint {
+				t.Errorf("debug_evaluate must set IdempotentHint=false, got %+v", tool.Annotations)
+			}
 		}
 	}
 	wantTools := []string{
-		"debug_launch", "debug_attach", "debug_core", "debug_sessions", "debug_adapters",
+		"debug_launch", "debug_attach", "debug_core", "debug_probe", "debug_sessions", "debug_adapters",
 		"debug_context", "debug_variables", "debug_step", "debug_continue", "debug_pause",
 		"debug_evaluate", "debug_breakpoint", "debug_set_variable", "debug_info", "debug_source",
 		"debug_exception_breakpoints", "debug_exception_info", "debug_disassemble",

@@ -334,3 +334,118 @@ func TestRouterRespawnBumpsEpochAndIsolatesSibling(t *testing.T) {
 		t.Fatalf("expected respawned A to serve requests: %v", err)
 	}
 }
+
+func waitForEventSeq(t *testing.T, r *Router, sid core.ServerID, after uint64) uint64 {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, err := r.EventCursor(sid)
+		if err != nil {
+			t.Fatalf("EventCursor: %v", err)
+		}
+		if cur > after {
+			return cur
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for event seq > %d", after)
+	return after
+}
+
+func TestRouterPerThreadStopAndContinuedEvent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := New()
+	defer r.CloseAll(context.Background())
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	sc := dapwire.NewConn(c2)
+
+	sid, _, err := r.Spawn(ctx, &adapter.PipeBackend{RWC: c1, ID: "threads"}, nil)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	seq := int32(0)
+	emit := func(name string, body map[string]any) {
+		t.Helper()
+		cur, err := r.EventCursor(sid)
+		if err != nil {
+			t.Fatalf("EventCursor: %v", err)
+		}
+		seq++
+		frame, err := dapwire.BuildEvent(seq, name, body)
+		if err != nil {
+			t.Fatalf("BuildEvent(%s): %v", name, err)
+		}
+		if err := sc.WriteRaw(frame); err != nil {
+			t.Fatalf("WriteRaw(%s): %v", name, err)
+		}
+		waitForEventSeq(t, r, sid, cur)
+	}
+
+	// Stop two threads (10 and 20) and allocate a frame handle.
+	emit("stopped", map[string]any{"reason": "breakpoint", "threadId": 10})
+	emit("stopped", map[string]any{"reason": "pause", "threadId": 20})
+	frame1, err := r.Virtualize(sid, core.KindFrame, 0)
+	if err != nil {
+		t.Fatalf("Virtualize frame: %v", err)
+	}
+
+	// Continue thread 10 only (allThreadsContinued: false): thread 20 remains stopped.
+	emit("continued", map[string]any{"threadId": 10, "allThreadsContinued": false})
+	stopped, reason, tid, hasTID, _, err := r.CurrentStop(sid)
+	if err != nil {
+		t.Fatalf("CurrentStop: %v", err)
+	}
+	if !stopped || !hasTID || tid != 20 || reason != "pause" {
+		t.Fatalf("expected server still stopped on thread 20 (pause), got stopped=%t hasTID=%t tid=%d reason=%q", stopped, hasTID, tid, reason)
+	}
+	if _, err := r.Resolve(frame1, core.KindFrame); err != nil {
+		t.Fatalf("expected frame handle to remain valid while thread 20 is stopped, got %v", err)
+	}
+
+	// Continue thread 20 (allThreadsContinued: false): now no threads remain stopped.
+	emit("continued", map[string]any{"threadId": 20, "allThreadsContinued": false})
+	stopped, _, _, _, _, _ = r.CurrentStop(sid)
+	if stopped {
+		t.Fatal("expected server not stopped after last stopped thread continued")
+	}
+	if _, err := r.Resolve(frame1, core.KindFrame); !errors.Is(err, core.ErrStaleEpoch) {
+		t.Fatalf("expected frame handle tombstoned with ErrStaleEpoch, got %v", err)
+	}
+
+	// Stop two threads again, then emit continued with allThreadsContinued: true.
+	emit("stopped", map[string]any{"reason": "breakpoint", "threadId": 10})
+	emit("stopped", map[string]any{"reason": "pause", "threadId": 20})
+	frame2, err := r.Virtualize(sid, core.KindFrame, 1)
+	if err != nil {
+		t.Fatalf("Virtualize frame2: %v", err)
+	}
+	emit("continued", map[string]any{"threadId": 10, "allThreadsContinued": true})
+	stopped, _, _, _, _, _ = r.CurrentStop(sid)
+	if stopped {
+		t.Fatal("expected allThreadsContinued=true to clear all stopped threads")
+	}
+	if _, err := r.Resolve(frame2, core.KindFrame); !errors.Is(err, core.ErrStaleEpoch) {
+		t.Fatalf("expected frame2 tombstoned with ErrStaleEpoch, got %v", err)
+	}
+
+	// Repeat with allThreadsContinued omitted (defaults to true per DAP spec).
+	emit("stopped", map[string]any{"reason": "breakpoint", "threadId": 10})
+	emit("stopped", map[string]any{"reason": "pause", "threadId": 20})
+	frame3, err := r.Virtualize(sid, core.KindFrame, 2)
+	if err != nil {
+		t.Fatalf("Virtualize frame3: %v", err)
+	}
+	emit("continued", map[string]any{"threadId": 10})
+	stopped, _, _, _, _, _ = r.CurrentStop(sid)
+	if stopped {
+		t.Fatal("expected omitted allThreadsContinued to clear all stopped threads")
+	}
+	if _, err := r.Resolve(frame3, core.KindFrame); !errors.Is(err, core.ErrStaleEpoch) {
+		t.Fatalf("expected frame3 tombstoned with ErrStaleEpoch, got %v", err)
+	}
+}

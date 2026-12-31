@@ -44,49 +44,51 @@ type BreakpointSpec struct {
 
 // LaunchParams configures starting a debug session.
 type LaunchParams struct {
-	Debugger        string            `json:"debugger,omitempty"`
-	Mode            string            `json:"mode"`
-	Path            string            `json:"path"`
-	Cwd             string            `json:"cwd,omitempty"`
-	Env             map[string]string `json:"env,omitempty"`
-	Args            []string          `json:"args,omitempty"`
-	Breakpoints     []BreakpointSpec  `json:"breakpoints,omitempty"`
-	StopOnEntry     bool              `json:"stopOnEntry,omitempty"`
-	FullContext     bool              `json:"fullContext,omitempty"`
-	GDBPath         string            `json:"gdbPath,omitempty"`
-	LLDBPath        string            `json:"lldbPath,omitempty"`
-	DelvePath       string            `json:"delvePath,omitempty"`
-	PythonPath      string            `json:"pythonPath,omitempty"`
-	JSDebugPath     string            `json:"jsDebugPath,omitempty"`
-	Port            string            `json:"port,omitempty"`
-	BashBinaryPath  string            `json:"bashBinaryPath,omitempty"`
-	BashAdapterPath string            `json:"bashAdapterPath,omitempty"`
-	NodePath        string            `json:"nodePath,omitempty"`
-	NetCoreDbgPath  string            `json:"netcoredbgPath,omitempty"`
-	BunDAPPath      string            `json:"bunDapPath,omitempty"`
-	BunPath         string            `json:"bunPath,omitempty"`
+	Debugger         string            `json:"debugger,omitempty"`
+	Mode             string            `json:"mode"`
+	Path             string            `json:"path"`
+	Cwd              string            `json:"cwd,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	Args             []string          `json:"args,omitempty"`
+	Breakpoints      []BreakpointSpec  `json:"breakpoints,omitempty"`
+	ExceptionFilters []string          `json:"exceptionFilters,omitempty"`
+	StopOnEntry      bool              `json:"stopOnEntry,omitempty"`
+	FullContext      bool              `json:"fullContext,omitempty"`
+	GDBPath          string            `json:"gdbPath,omitempty"`
+	LLDBPath         string            `json:"lldbPath,omitempty"`
+	DelvePath        string            `json:"delvePath,omitempty"`
+	PythonPath       string            `json:"pythonPath,omitempty"`
+	JSDebugPath      string            `json:"jsDebugPath,omitempty"`
+	Port             string            `json:"port,omitempty"`
+	BashBinaryPath   string            `json:"bashBinaryPath,omitempty"`
+	BashAdapterPath  string            `json:"bashAdapterPath,omitempty"`
+	NodePath         string            `json:"nodePath,omitempty"`
+	NetCoreDbgPath   string            `json:"netcoredbgPath,omitempty"`
+	BunDAPPath       string            `json:"bunDapPath,omitempty"`
+	BunPath          string            `json:"bunPath,omitempty"`
 }
 
 // AttachParams configures attaching to a live process or remote debug target.
 type AttachParams struct {
-	Debugger       string           `json:"debugger,omitempty"`
-	ProcessID      FlexInt          `json:"processId,omitempty"`
-	Host           string           `json:"host,omitempty"`
-	Target         string           `json:"target,omitempty"`
-	Path           string           `json:"path,omitempty"`
-	Breakpoints    []BreakpointSpec `json:"breakpoints,omitempty"`
-	StopOnEntry    bool             `json:"stopOnEntry,omitempty"`
-	FullContext    bool             `json:"fullContext,omitempty"`
-	GDBPath        string           `json:"gdbPath,omitempty"`
-	LLDBPath       string           `json:"lldbPath,omitempty"`
-	DelvePath      string           `json:"delvePath,omitempty"`
-	PythonPath     string           `json:"pythonPath,omitempty"`
-	JSDebugPath    string           `json:"jsDebugPath,omitempty"`
-	NodePath       string           `json:"nodePath,omitempty"`
-	Port           string           `json:"port,omitempty"`
-	NetCoreDbgPath string           `json:"netcoredbgPath,omitempty"`
-	BunDAPPath     string           `json:"bunDapPath,omitempty"`
-	BunPath        string           `json:"bunPath,omitempty"`
+	Debugger         string           `json:"debugger,omitempty"`
+	ProcessID        FlexInt          `json:"processId,omitempty"`
+	Host             string           `json:"host,omitempty"`
+	Target           string           `json:"target,omitempty"`
+	Path             string           `json:"path,omitempty"`
+	Breakpoints      []BreakpointSpec `json:"breakpoints,omitempty"`
+	ExceptionFilters []string         `json:"exceptionFilters,omitempty"`
+	StopOnEntry      bool             `json:"stopOnEntry,omitempty"`
+	FullContext      bool             `json:"fullContext,omitempty"`
+	GDBPath          string           `json:"gdbPath,omitempty"`
+	LLDBPath         string           `json:"lldbPath,omitempty"`
+	DelvePath        string           `json:"delvePath,omitempty"`
+	PythonPath       string           `json:"pythonPath,omitempty"`
+	JSDebugPath      string           `json:"jsDebugPath,omitempty"`
+	NodePath         string           `json:"nodePath,omitempty"`
+	Port             string           `json:"port,omitempty"`
+	NetCoreDbgPath   string           `json:"netcoredbgPath,omitempty"`
+	BunDAPPath       string           `json:"bunDapPath,omitempty"`
+	BunPath          string           `json:"bunPath,omitempty"`
 }
 
 // CoreParams configures post-mortem core dump debugging.
@@ -711,6 +713,7 @@ type sessionMeta struct {
 	explicitStopOnEntry bool
 	lineBPs             map[string][]BreakpointSpec
 	funcBPs             []BreakpointSpec
+	exceptionFilters    []string
 	childProvider       adapter.ChildBackendProvider
 	delegatesToChild    bool
 	delegatedFrom       core.ServerID
@@ -978,12 +981,12 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 	if err != nil {
 		return nil, err
 	}
-	stopOnEntry := p.StopOnEntry || len(p.Breakpoints) == 0
+	stopOnEntry := p.StopOnEntry || (len(p.Breakpoints) == 0 && len(p.ExceptionFilters) == 0)
 	args, err := b.LaunchArgs(p.Mode, p.Path, stopOnEntry, p.Args)
 	if err != nil {
 		return nil, err
 	}
-	return s.startSession(ctx, b, bCfg, p.Mode, p.Path, "launch", args, p.Breakpoints, p.StopOnEntry, p.FullContext)
+	return s.startSession(ctx, b, bCfg, p.Mode, p.Path, "launch", args, p.Breakpoints, p.ExceptionFilters, p.StopOnEntry, p.FullContext)
 }
 
 // Attach starts a new session attached to an existing process ID or remote debug target.
@@ -1016,12 +1019,12 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 	if err != nil {
 		return nil, err
 	}
-	stopOnEntry := p.StopOnEntry || len(p.Breakpoints) == 0
+	stopOnEntry := p.StopOnEntry || (len(p.Breakpoints) == 0 && len(p.ExceptionFilters) == 0)
 	args, err := b.AttachArgs(p.ProcessID.Int(), p.Path, stopOnEntry)
 	if err != nil {
 		return nil, err
 	}
-	return s.startSession(ctx, b, bCfg, "attach", p.Path, "attach", args, p.Breakpoints, p.StopOnEntry, p.FullContext)
+	return s.startSession(ctx, b, bCfg, "attach", p.Path, "attach", args, p.Breakpoints, p.ExceptionFilters, p.StopOnEntry, p.FullContext)
 }
 
 // Core opens a core dump in a new debug session.
@@ -1047,7 +1050,7 @@ func (s *Service) Core(ctx context.Context, p CoreParams) (*StopResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.startSession(ctx, b, bCfg, "core", p.Path, b.CoreRequestType(), args, nil, true, p.FullContext)
+	return s.startSession(ctx, b, bCfg, "core", p.Path, b.CoreRequestType(), args, nil, nil, true, p.FullContext)
 }
 
 func (s *Service) startSession(
@@ -1057,6 +1060,7 @@ func (s *Service) startSession(
 	mode, program, launchCmd string,
 	launchArgs map[string]any,
 	bps []BreakpointSpec,
+	exceptionFilters []string,
 	explicitStopOnEntry, fullContext bool,
 ) (*StopResult, error) {
 	sid, epoch, err := s.router.Spawn(ctx, b, s.stderr)
@@ -1087,12 +1091,13 @@ func (s *Service) startSession(
 		launchArgs:          launchArgs,
 		explicitStopOnEntry: explicitStopOnEntry,
 		lineBPs:             make(map[string][]BreakpointSpec),
+		exceptionFilters:    append([]string(nil), exceptionFilters...),
 		childProvider:       childProvider,
 		delegatesToChild:    delegatesToChild,
 	}
 	s.mu.Unlock()
 
-	res, err := s.handshakeSession(ctx, sid, epoch, b, mode, launchCmd, launchArgs, bps, explicitStopOnEntry, fullContext)
+	res, err := s.handshakeSession(ctx, sid, epoch, b, mode, launchCmd, launchArgs, bps, exceptionFilters, explicitStopOnEntry, fullContext)
 	if err != nil {
 		return nil, err
 	}
@@ -1111,6 +1116,7 @@ func (s *Service) handshakeSession(
 	mode, launchCmd string,
 	launchArgs map[string]any,
 	bps []BreakpointSpec,
+	exceptionFilters []string,
 	explicitStopOnEntry, fullContext bool,
 ) (*StopResult, error) {
 	var delegatesToChild bool
@@ -1162,6 +1168,14 @@ func (s *Service) handshakeSession(
 	if err := s.applyInitialBreakpoints(ctx, sid, bps); err != nil {
 		return nil, err
 	}
+	if len(exceptionFilters) > 0 {
+		if _, err := s.SetExceptionBreakpoints(ctx, ExceptionBreakpointParams{
+			SessionID: FlexInt(sid),
+			Filters:   exceptionFilters,
+		}); err != nil {
+			return nil, err
+		}
+	}
 
 	if caps.SupportsConfigurationDoneRequest == nil || *caps.SupportsConfigurationDoneRequest {
 		if _, err := s.router.Call(ctx, sid, string(dap.CommandConfigurationDoneRequest), dap.ConfigurationDoneArguments{}); err != nil {
@@ -1181,16 +1195,17 @@ func (s *Service) handshakeSession(
 
 	_ = s.router.MarkLive(sid)
 
-	expectStop := explicitStopOnEntry || len(bps) == 0
+	hasStopTargets := len(bps) > 0 || len(exceptionFilters) > 0
+	expectStop := explicitStopOnEntry || !hasStopTargets
 	if delegatesToChild {
-		return s.awaitDelegatedChildStop(ctx, sid, mode, bps, explicitStopOnEntry, fullContext, expectStop, evCh, launchDone)
+		return s.awaitDelegatedChildStop(ctx, sid, mode, bps, exceptionFilters, explicitStopOnEntry, fullContext, expectStop, evCh, launchDone)
 	}
 
 	res, err := s.waitForInitialStop(ctx, sid, epoch, b.AdapterID(), mode, stopCursor, fullContext, expectStop)
 	if err != nil {
 		return nil, fmt.Errorf("waiting for stop: %w", err)
 	}
-	res, err = s.continuePastInitialEntry(ctx, sid, mode, res, bps, explicitStopOnEntry, fullContext)
+	res, err = s.continuePastInitialEntry(ctx, sid, mode, res, hasStopTargets, explicitStopOnEntry, fullContext)
 	if err != nil {
 		return nil, err
 	}
@@ -1203,10 +1218,10 @@ func (s *Service) continuePastInitialEntry(
 	sid core.ServerID,
 	mode string,
 	res *StopResult,
-	bps []BreakpointSpec,
+	hasStopTargets bool,
 	explicitStopOnEntry, fullContext bool,
 ) (*StopResult, error) {
-	if !res.Terminated && len(bps) > 0 && !explicitStopOnEntry &&
+	if !res.Terminated && hasStopTargets && !explicitStopOnEntry &&
 		(res.Reason == "entry" || (mode == "attach" && res.Reason == "attach")) {
 		return s.Continue(ctx, ContinueParams{
 			SessionID:   FlexInt(sid),
@@ -1222,6 +1237,7 @@ func (s *Service) awaitDelegatedChildStop(
 	parentSID core.ServerID,
 	mode string,
 	bps []BreakpointSpec,
+	exceptionFilters []string,
 	explicitStopOnEntry, fullContext, expectStop bool,
 	evCh <-chan router.RouterEvent,
 	launchDone <-chan error,
@@ -1261,7 +1277,7 @@ func (s *Service) awaitDelegatedChildStop(
 	if err != nil {
 		return nil, fmt.Errorf("waiting for delegated child stop: %w", err)
 	}
-	res, err = s.continuePastInitialEntry(ctx, childSID, mode, res, bps, explicitStopOnEntry, fullContext)
+	res, err = s.continuePastInitialEntry(ctx, childSID, mode, res, len(bps) > 0 || len(exceptionFilters) > 0, explicitStopOnEntry, fullContext)
 	if err != nil {
 		return nil, err
 	}
@@ -1297,6 +1313,7 @@ func (s *Service) Restart(ctx context.Context, p RestartParams) (*StopResult, er
 		savedBPs = append(savedBPs, specs...)
 	}
 	savedBPs = append(savedBPs, m.funcBPs...)
+	savedExcFilters := append([]string(nil), m.exceptionFilters...)
 	s.mu.Unlock()
 
 	if delegatedFrom != 0 {
@@ -1314,7 +1331,7 @@ func (s *Service) Restart(ctx context.Context, p RestartParams) (*StopResult, er
 	if err != nil {
 		return nil, err
 	}
-	return s.handshakeSession(ctx, sid, epoch, b, mode, launchCmd, launchArgs, savedBPs, explicitStop, p.FullContext)
+	return s.handshakeSession(ctx, sid, epoch, b, mode, launchCmd, launchArgs, savedBPs, savedExcFilters, explicitStop, p.FullContext)
 }
 
 func (s *Service) handleReverseRequest(ctx context.Context, req router.ReverseRequest) (any, error) {
@@ -2230,10 +2247,15 @@ func (s *Service) Continue(ctx context.Context, p ContinueParams) (*StopResult, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.router.Call(ctx, sid, string(dap.CommandContinueRequest), dap.ContinueArguments{ThreadId: int32(dapThread)}); err != nil {
+	contResp, err := s.router.Call(ctx, sid, string(dap.CommandContinueRequest), dap.ContinueArguments{ThreadId: int32(dapThread)})
+	if err != nil {
 		return nil, err
 	}
-	_ = s.router.MarkContinued(sid)
+	allContinued := true
+	if body, derr := dapwire.DecodeBody[dap.ContinueResponseBody](contResp.Envelope); derr == nil && body.AllThreadsContinued != nil {
+		allContinued = *body.AllThreadsContinued
+	}
+	_ = s.router.MarkThreadContinued(sid, dapThread, allContinued)
 	return s.waitForStop(ctx, sid, info.Epoch, info.AdapterID, cursor, p.FullContext)
 }
 
