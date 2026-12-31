@@ -13,7 +13,9 @@ REQUIRED_ROOT_FILES = [
     ".editorconfig",
     "README.md",
     "LICENSE",
-"CONTRIBUTING.md",    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "CITATION.cff",
     "TASKS.md",
 ]
 
@@ -38,6 +40,7 @@ LANG_SPECIFIC_FILES = {
 
 CI_SPECIFIC_FILES = {
 "github": [
+        ".github/settings.yml",
         ".github/workflows/verify-signed-commits.yml",
         ".github/workflows/check-template-update.yml",
         ".github/dependabot.yml",
@@ -45,8 +48,9 @@ CI_SPECIFIC_FILES = {
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         ".github/ISSUE_TEMPLATE/feature_request.yml",
         ".github/ISSUE_TEMPLATE/config.yml",
-".github/workflows/tasks-lint.yml",
-".github/workflows/go.yml",
+        ".github/workflows/tasks-lint.yml",
+        ".github/workflows/go.yml",
+        "scripts/sync-github.py",
     ],
 }
 
