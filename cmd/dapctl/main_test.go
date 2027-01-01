@@ -641,4 +641,19 @@ func TestCLIProbeViaSocketAndExpressions(t *testing.T) {
 	if strings.TrimSpace(stdout.String()) != "[]" {
 		t.Fatalf("expected 0 active sessions after probe, got %s", stdout.String())
 	}
+
+	// --frame-name selects frame 0 ("main") and --frame-index 5 fails out of range.
+	stdout.Reset()
+	if err := run(ctx, []string{
+		"probe", "--socket", sock, "--no-autospawn",
+		"--path", "/tmp/prog", "--frame-name", "main", "--expr", "count", "--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("probe --frame-name: %v", err)
+	}
+	if err := run(ctx, []string{
+		"probe", "--socket", sock, "--no-autospawn",
+		"--path", "/tmp/prog", "--frame-index", "5", "--json",
+	}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("expected out of range error for --frame-index 5, got %v", err)
+	}
 }

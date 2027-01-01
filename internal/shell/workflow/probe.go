@@ -33,6 +33,8 @@ type ProbeParams struct {
 	ExceptionFilters []string          `json:"exceptionFilters,omitempty"`
 	StopOnEntry      bool              `json:"stopOnEntry,omitempty"`
 	Expressions      []string          `json:"expressions,omitempty"`
+	FrameIndex       *FlexInt          `json:"frameIndex,omitempty"`
+	FrameName        string            `json:"frameName,omitempty"`
 	MaxFrames        FlexInt           `json:"maxFrames,omitempty"`
 	MaxVarsPerScope  FlexInt           `json:"maxVarsPerScope,omitempty"`
 	GDBPath          string            `json:"gdbPath,omitempty"`
@@ -58,17 +60,18 @@ type ProbeEvaluation struct {
 
 // ProbeResult is the bounded snapshot returned by Service.Probe.
 type ProbeResult struct {
-	AdapterID       string               `json:"adapterId,omitempty"`
-	Mode            string               `json:"mode"`
-	Reason          string               `json:"reason,omitempty"`
-	Terminated      bool                 `json:"terminated,omitempty"`
-	Message         string               `json:"message,omitempty"`
-	Frames          []FrameView          `json:"frames,omitempty"`
-	Scopes          []ScopeView          `json:"scopes,omitempty"`
-	TruncatedScopes []string             `json:"truncatedScopes,omitempty"`
-	Exception       *ExceptionInfoResult `json:"exception,omitempty"`
-	Evaluations     []ProbeEvaluation    `json:"evaluations,omitempty"`
-	Output          []string             `json:"output,omitempty"`
+	AdapterID          string               `json:"adapterId,omitempty"`
+	Mode               string               `json:"mode"`
+	Reason             string               `json:"reason,omitempty"`
+	Terminated         bool                 `json:"terminated,omitempty"`
+	Message            string               `json:"message,omitempty"`
+	SelectedFrameIndex int                  `json:"selectedFrameIndex,omitempty"`
+	Frames             []FrameView          `json:"frames,omitempty"`
+	Scopes             []ScopeView          `json:"scopes,omitempty"`
+	TruncatedScopes    []string             `json:"truncatedScopes,omitempty"`
+	Exception          *ExceptionInfoResult `json:"exception,omitempty"`
+	Evaluations        []ProbeEvaluation    `json:"evaluations,omitempty"`
+	Output             []string             `json:"output,omitempty"`
 }
 
 // FormatText renders ProbeResult concisely for CLI or MCP text responses.
@@ -259,6 +262,35 @@ func boundProbeScopes(scopes []ScopeView, maxVars int) ([]ScopeView, []string) {
 	return out, truncated
 }
 
+func selectProbeFrame(frames []FrameView, idx *FlexInt, name string) (FrameView, int, error) {
+	trimmed := strings.TrimSpace(name)
+	if len(frames) == 0 {
+		if trimmed != "" || idx != nil {
+			return FrameView{}, 0, fmt.Errorf("probe frame selection requested but no stack frames are available")
+		}
+		return FrameView{}, 0, nil
+	}
+	if trimmed != "" {
+		needle := strings.ToLower(trimmed)
+		names := make([]string, 0, len(frames))
+		for i, f := range frames {
+			names = append(names, f.Name)
+			if strings.Contains(strings.ToLower(f.Name), needle) {
+				return f, i, nil
+			}
+		}
+		return FrameView{}, 0, fmt.Errorf("probe frameName %q not found in frames [%s]", trimmed, strings.Join(names, ", "))
+	}
+	if idx != nil {
+		n := idx.Int()
+		if n < 0 || n >= len(frames) {
+			return FrameView{}, 0, fmt.Errorf("probe frameIndex %d out of range (0..%d)", n, len(frames)-1)
+		}
+		return frames[n], n, nil
+	}
+	return frames[0], 0, nil
+}
+
 // Probe runs a one-shot inspection session, captures a bounded snapshot at the
 // first stop, and always stops or detaches the session before returning.
 func (s *Service) Probe(ctx context.Context, p ProbeParams) (*ProbeResult, error) {
@@ -307,9 +339,30 @@ func (s *Service) Probe(ctx context.Context, p ProbeParams) (*ProbeResult, error
 	if err != nil {
 		return nil, fmt.Errorf("probe context: %w", err)
 	}
+	selFrame, selIdx, err := selectProbeFrame(ctxRes.Frames, p.FrameIndex, p.FrameName)
+	if err != nil {
+		return nil, err
+	}
+	res.SelectedFrameIndex = selIdx
+	res.Output = append(res.Output, ctxRes.Output...)
+
+	if selIdx != 0 {
+		selVID := FlexInt(selFrame.ID)
+		selCtx, serr := s.Context(ctx, ContextParams{
+			SessionID: FlexInt(stopRes.SessionID),
+			ThreadID:  FlexInt(stopRes.ThreadID),
+			FrameID:   &selVID,
+			MaxFrames: FlexInt(maxFrames),
+		})
+		if serr != nil {
+			return nil, fmt.Errorf("probe frame context: %w", serr)
+		}
+		ctxRes = selCtx
+		res.Output = append(res.Output, selCtx.Output...)
+	}
+
 	res.Frames = ctxRes.Frames
 	res.Scopes, res.TruncatedScopes = boundProbeScopes(ctxRes.Scopes, maxVars)
-	res.Output = append(res.Output, ctxRes.Output...)
 
 	if strings.EqualFold(stopRes.Reason, "exception") {
 		if excRes, eerr := s.ExceptionInfo(ctx, ExceptionInfoParams{
@@ -321,17 +374,17 @@ func (s *Service) Probe(ctx context.Context, p ProbeParams) (*ProbeResult, error
 	}
 
 	if len(p.Expressions) > 0 {
-		var topFrameID *FlexInt
+		var targetFrameID *FlexInt
 		if len(ctxRes.Frames) > 0 {
-			fv := FlexInt(ctxRes.Frames[0].ID)
-			topFrameID = &fv
+			fv := FlexInt(selFrame.ID)
+			targetFrameID = &fv
 		}
 		res.Evaluations = make([]ProbeEvaluation, 0, len(p.Expressions))
 		for _, expr := range p.Expressions {
 			evRes, eerr := s.Evaluate(ctx, EvaluateParams{
 				SessionID:  FlexInt(stopRes.SessionID),
 				Expression: expr,
-				FrameID:    topFrameID,
+				FrameID:    targetFrameID,
 			})
 			if eerr != nil {
 				res.Evaluations = append(res.Evaluations, ProbeEvaluation{

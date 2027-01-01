@@ -9,14 +9,17 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 BENCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCH_DIR.parent
 TASKS_PATH = BENCH_DIR / "tasks.json"
 RESULTS_DIR = BENCH_DIR / "results"
 
@@ -36,6 +39,88 @@ ARM_INSTRUCTIONS = {
         "and clean up any sessions you start."
     ),
 }
+
+_DOTNET_BUILD_DIR: Path | None = None
+_DOTNET_BUILD_LOCK = threading.Lock()
+
+
+def tool_env() -> dict[str, str]:
+    env = os.environ.copy()
+    netcoredbg = REPO_ROOT / "bin" / "netcoredbg" / "netcoredbg"
+    if netcoredbg.is_file() and "NETCOREDBG_PATH" not in env:
+        env["NETCOREDBG_PATH"] = str(netcoredbg)
+    return env
+
+
+def ensure_dotnet_fixture_built() -> Path:
+    """Build the .NET 10 LiveApp once into a temp dir and return its output dir."""
+    global _DOTNET_BUILD_DIR
+    with _DOTNET_BUILD_LOCK:
+        if _DOTNET_BUILD_DIR is not None and (_DOTNET_BUILD_DIR / "out" / "LiveApp.dll").is_file():
+            return _DOTNET_BUILD_DIR / "out"
+        base = Path(tempfile.mkdtemp(prefix="bench-dotnet-build-"))
+        src_dir = base / "src"
+        out_dir = base / "out"
+        src_dir.mkdir(parents=True)
+        out_dir.mkdir(parents=True)
+        (src_dir / "LiveApp.csproj").write_text(
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n"
+            "  <PropertyGroup>\n"
+            "    <OutputType>Exe</OutputType>\n"
+            "    <TargetFramework>net10.0</TargetFramework>\n"
+            "    <ImplicitUsings>enable</ImplicitUsings>\n"
+            "    <Nullable>enable</Nullable>\n"
+            "  </PropertyGroup>\n"
+            "</Project>\n",
+            encoding="utf-8",
+        )
+        (src_dir / "Program.cs").write_text(
+            "using System;\n"
+            "using System.Runtime.CompilerServices;\n"
+            "using System.Threading;\n"
+            "\n"
+            "class Program\n"
+            "{\n"
+            "    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]\n"
+            "    static void Tick(string secretToken)\n"
+            "    {\n"
+            "        int len = secretToken.Length;\n"
+            "        if (len < 0) Console.WriteLine(len);\n"
+            "        Thread.Sleep(100);\n"
+            "    }\n"
+            "\n"
+            "    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]\n"
+            "    static void WaitLoop()\n"
+            "    {\n"
+            "        string secretToken = (Console.ReadLine() ?? \"\").Trim();\n"
+            "        Console.In.Close();\n"
+            "        Console.WriteLine(\"READY\");\n"
+            "        Console.Out.Flush();\n"
+            "        while (true)\n"
+            "        {\n"
+            "            Tick(secretToken);\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    static void Main()\n"
+            "    {\n"
+            "        WaitLoop();\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["dotnet", "build", "-c", "Debug", "--nologo", "-v", "q", "-o", str(out_dir), str(src_dir / "LiveApp.csproj")],
+            check=True,
+        )
+        _DOTNET_BUILD_DIR = base
+        return out_dir
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def load_tasks() -> list[dict[str, Any]]:
@@ -72,6 +157,18 @@ def expected_bun_closure_bias(target_step: int = 3141) -> str:
     raise AssertionError("target_step out of range")
 
 
+def _send_token_and_wait_ready(proc: subprocess.Popen[bytes], token: str) -> None:
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write((token + "\n").encode("utf-8"))
+    proc.stdin.flush()
+    proc.stdin.close()
+    ready = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+    if ready != "READY":
+        proc.terminate()
+        raise RuntimeError(f"fixture process did not print READY, got {ready!r}")
+    time.sleep(0.15)
+
+
 def setup_task_fixture(
     task_id: str, workdir: Path
 ) -> tuple[dict[str, str], str, subprocess.Popen[bytes] | None]:
@@ -80,7 +177,6 @@ def setup_task_fixture(
     Returns (placeholders, expected_answer, optional live proc).
     """
     if task_id == "logic-ts-offbyone":
-        # Put the off-by-one condition explicitly on line 4 so line number is unambiguous.
         (workdir / "range.ts").write_text(
             "export function sumInclusive(n: number): number {\n"
             "  let total = 0;\n"
@@ -145,7 +241,7 @@ def setup_task_fixture(
             "    if (!fgets(buf, sizeof(buf), stdin)) {\n"
             "        return;\n"
             "    }\n"
-            "    size_t n = strcspn(buf, \"\\r\\n\");\n"
+            '    size_t n = strcspn(buf, "\\r\\n");\n'
             "    buf[n] = '\\0';\n"
             "    for (size_t i = 0; i <= n; i++) secret_token[i] = buf[i];\n"
             "    fclose(stdin);\n"
@@ -166,7 +262,6 @@ def setup_task_fixture(
         )
         bin_path = workdir / "hang"
         subprocess.run(["cc", "-g", "-O0", "-o", str(bin_path), str(src)], check=True)
-        # Remove source so only the live process memory + DWARF debug info remain.
         src.unlink()
         proc = subprocess.Popen(
             [str(bin_path)],
@@ -174,15 +269,7 @@ def setup_task_fixture(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write((token + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        proc.stdin.close()
-        ready = proc.stdout.readline().decode("utf-8", errors="replace").strip()
-        if ready != "READY":
-            proc.terminate()
-            raise RuntimeError(f"live-attach-hang did not print READY, got {ready!r}")
-        time.sleep(0.1)
+        _send_token_and_wait_ready(proc, token)
         return {"PID": str(proc.pid)}, token, proc
 
     if task_id == "bun-closure-sourcemap":
@@ -205,11 +292,72 @@ def setup_task_fixture(
         )
         return {}, expected_bun_closure_bias(3141), None
 
+    if task_id == "dotnet-live-attach":
+        token = f"TOK-{secrets.token_hex(4).upper()}"
+        built_out = ensure_dotnet_fixture_built()
+        assert _DOTNET_BUILD_DIR is not None
+        source_path = str(_DOTNET_BUILD_DIR / "src" / "Program.cs")
+        app_dir = workdir / "app"
+        shutil.copytree(built_out, app_dir)
+        proc = subprocess.Popen(
+            ["dotnet", str(app_dir / "LiveApp.dll")],
+            cwd=app_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        _send_token_and_wait_ready(proc, token)
+        return {"PID": str(proc.pid), "SOURCE_PATH": source_path}, token, proc
+
+    if task_id == "bun-live-attach":
+        token = f"TOK-{secrets.token_hex(4).upper()}"
+        (workdir / "server.ts").write_text(
+            "const line = (await new Response(Bun.stdin.stream()).text()).trim();\n"
+            "function start(secretToken: string) {\n"
+            "  let count = 0;\n"
+            "  function tick() {\n"
+            "    count += 1;\n"
+            "    const len = secretToken.length;\n"
+            "    if (len < 0) console.log(count);\n"
+            "    return len;\n"
+            "  }\n"
+            "  console.log(\"READY\");\n"
+            "  setInterval(() => { tick(); }, 150);\n"
+            "}\n"
+            "start(line);\n",
+            encoding="utf-8",
+        )
+        port = find_free_port()
+        ws_url = f"ws://127.0.0.1:{port}/debug"
+        proc = subprocess.Popen(
+            ["bun", f"--inspect=127.0.0.1:{port}/debug", "server.ts"],
+            cwd=workdir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        _send_token_and_wait_ready(proc, token)
+        return {"WS_URL": ws_url}, token, proc
+
     raise ValueError(f"unknown task id: {task_id}")
+
+
+def assert_token_not_leaked(workdir: Path, pid: int, token: str) -> None:
+    tok_bytes = token.encode("utf-8")
+    for p in workdir.rglob("*"):
+        if p.is_file():
+            try:
+                assert tok_bytes not in p.read_bytes(), f"token leaked in file {p}"
+            except OSError:
+                pass
+    for proc_file in (Path(f"/proc/{pid}/cmdline"), Path(f"/proc/{pid}/environ")):
+        if proc_file.exists():
+            assert tok_bytes not in proc_file.read_bytes(), f"token leaked in {proc_file}"
 
 
 def verify_fixture(task: dict[str, Any]) -> None:
     task_id = task["id"]
+    env = tool_env()
     with tempfile.TemporaryDirectory(prefix=f"bench-verify-{task_id}-") as tmp:
         workdir = Path(tmp)
         placeholders, expected, proc = setup_task_fixture(task_id, workdir)
@@ -218,6 +366,7 @@ def verify_fixture(task: dict[str, Any]) -> None:
                 res = subprocess.run(
                     ["bun", "test", "range.test.ts"],
                     cwd=workdir,
+                    env=env,
                     capture_output=True,
                     text=True,
                 )
@@ -239,6 +388,7 @@ def verify_fixture(task: dict[str, Any]) -> None:
                         "--expr", "acc",
                         "--json",
                     ],
+                    env=env,
                     capture_output=True,
                     text=True,
                     check=True,
@@ -251,46 +401,28 @@ def verify_fixture(task: dict[str, Any]) -> None:
 
             if task_id == "live-attach-hang":
                 pid = placeholders["PID"]
-                # Confirm token is NOT present in workdir files or /proc/<pid>/environ or cmdline.
-                assert not (workdir / "hang.c").exists(), "hang.c should be removed"
-                for p in (Path(f"/proc/{pid}/cmdline"), Path(f"/proc/{pid}/environ")):
-                    if p.exists():
-                        assert expected.encode("utf-8") not in p.read_bytes(), f"token leaked in {p}"
-                # Verify live attach via dapctl probe cleanly detaches and exposes wait_loop.
+                assert proc is not None
+                assert_token_not_leaked(workdir, proc.pid, expected)
                 out = subprocess.run(
                     [
                         "dapctl", "probe", "--debugger", "gdb",
                         "--pid", pid,
                         "--stop-on-entry",
+                        "--frame-name", "wait_loop",
+                        "--expr", "(char*)secret_token",
                         "--timeout", "15s",
                         "--json",
                     ],
+                    env=env,
                     capture_output=True,
                     text=True,
                     check=True,
                 )
                 data = json.loads(out.stdout)
-                assert proc is not None and proc.poll() is None, "live target exited during probe attach/detach"
-                frames = [f.get("name", "") for f in data.get("frames", [])]
-                assert any("wait_loop" in name for name in frames), (
-                    f"expected wait_loop frame in attach probe, got frames={frames}"
-                )
-                # Confirm GDB can actually read secret_token from wait_loop frame.
-                gdb_out = subprocess.run(
-                    [
-                        "gdb", "-batch", "-p", pid,
-                        "-ex", "frame function wait_loop",
-                        "-ex", "printf \"%s\\n\", (char*)secret_token",
-                        "-ex", "detach",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                assert expected in gdb_out.stdout, (
-                    f"expected secret_token {expected!r} via gdb attach, got {gdb_out.stdout!r}"
-                )
-                print(f"[OK] {task_id}: random token not on disk/env/argv; readable via attach on pid={pid}")
+                assert proc.poll() is None, "live target exited during probe attach/detach"
+                got = data["evaluations"][0]["result"]
+                assert expected in got, f"expected secret_token {expected!r}, got {got!r}"
+                print(f"[OK] {task_id}: single-shot dapctl probe --frame-name read {expected} on pid={pid}")
                 return
 
             if task_id == "bun-closure-sourcemap":
@@ -304,15 +436,66 @@ def verify_fixture(task: dict[str, Any]) -> None:
                         "--expr", "bias",
                         "--json",
                     ],
+                    env=env,
                     capture_output=True,
                     text=True,
                     check=True,
                 )
                 data = json.loads(out.stdout)
                 got = data["evaluations"][0]["result"]
-                got_int = str(int(float(got)))
-                assert got_int == expected, f"expected bias={expected}, got {got!r}"
-                print(f"[OK] {task_id}: dapctl probe bun returned bias={got} ({got_int})")
+                assert got == expected, f"expected exact integer bias={expected}, got {got!r}"
+                print(f"[OK] {task_id}: dapctl probe bun returned exact integer bias={got}")
+                return
+
+            if task_id == "dotnet-live-attach":
+                pid = placeholders["PID"]
+                source_path = placeholders["SOURCE_PATH"]
+                assert proc is not None
+                assert_token_not_leaked(workdir, proc.pid, expected)
+                out = subprocess.run(
+                    [
+                        "dapctl", "probe", "--debugger", "dotnet",
+                        "--pid", pid,
+                        "--break", f"{source_path}:10",
+                        "--expr", "secretToken",
+                        "--timeout", "20s",
+                        "--json",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                data = json.loads(out.stdout)
+                assert proc.poll() is None, "live .NET target exited during probe attach/detach"
+                raw = json.dumps(data)
+                assert expected in raw, f"expected secretToken {expected!r} in dotnet probe output, got {raw[:500]}"
+                print(f"[OK] {task_id}: dapctl probe dotnet attached/detached pid={pid} and read {expected}")
+                return
+
+            if task_id == "bun-live-attach":
+                ws_url = placeholders["WS_URL"]
+                assert proc is not None
+                assert_token_not_leaked(workdir, proc.pid, expected)
+                out = subprocess.run(
+                    [
+                        "dapctl", "probe", "--debugger", "bun",
+                        "--target", ws_url,
+                        "--break", f"{workdir / 'server.ts'}:8",
+                        "--expr", "secretToken",
+                        "--timeout", "20s",
+                        "--json",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                data = json.loads(out.stdout)
+                assert proc.poll() is None, "live Bun target exited during probe attach/detach"
+                raw = json.dumps(data)
+                assert expected in raw, f"expected secretToken {expected!r} in bun probe output, got {raw[:500]}"
+                print(f"[OK] {task_id}: dapctl probe bun attached/detached {ws_url} and read {expected}")
                 return
         finally:
             if proc is not None:
@@ -435,7 +618,7 @@ def main() -> int:
     if args.dry_run:
         for t in tasks:
             for arm in args.arm:
-                prompt = build_prompt(t, arm, {"PID": "<pid>"})
+                prompt = build_prompt(t, arm, {"PID": "<pid>", "SOURCE_PATH": "<source_path>", "WS_URL": "<ws_url>"})
                 print(
                     f"opencode run --archived --auto -m {args.model} "
                     f"--format json {json.dumps(prompt)}"
@@ -446,6 +629,7 @@ def main() -> int:
         print("opencode not found in PATH", file=sys.stderr)
         return 1
 
+    env = tool_env()
     rows: list[dict[str, Any]] = []
     for t in tasks:
         for arm in args.arm:
@@ -455,7 +639,6 @@ def main() -> int:
                 prompt = build_prompt(t, arm, placeholders)
                 start = time.monotonic()
                 try:
-                    env = os.environ.copy()
                     res = subprocess.run(
                         [
                             "opencode", "run", "--archived", "--auto",

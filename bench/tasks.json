@@ -31,6 +31,22 @@
       "description": "In closure.ts, inspect the nested closure when `step === 3141` at line 6 and report the exact unsigned decimal value of captured variable `bias`.",
       "expected_answer": "COMPUTED",
       "answer_hint": "Reply with ONLY the unsigned decimal integer value of `bias`."
+    },
+    {
+      "id": "dotnet-live-attach",
+      "category": "dotnet-live-attach",
+      "runtime": "dotnet",
+      "description": "Attach to the already-running .NET 10 process PID {PID} (running `./app/LiveApp.dll`, compiled from `{SOURCE_PATH}`; do not kill or restart it; detach cleanly) and read the local string variable `secretToken` inside `Tick` (line 10 of `{SOURCE_PATH}`). The token was supplied over stdin at startup and is not on disk, in argv, or in the environment.",
+      "expected_answer": "DYNAMIC",
+      "answer_hint": "Reply with ONLY the string value of `secretToken`."
+    },
+    {
+      "id": "bun-live-attach",
+      "category": "bun-live-attach",
+      "runtime": "bun",
+      "description": "Attach to the already-running Bun process exposing its inspector at `{WS_URL}` (running `server.ts`; do not kill or restart it; detach cleanly) and read the closure variable `secretToken` inside `tick` (line 8 of `server.ts`). The token was supplied over stdin at startup and is not on disk, in argv, or in the environment.",
+      "expected_answer": "DYNAMIC",
+      "answer_hint": "Reply with ONLY the string value of `secretToken`."
     }
   ]
 }

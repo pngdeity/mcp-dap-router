@@ -26,8 +26,8 @@ dapctl probe --debugger gdb --mode binary --path ./loop \
 dapctl probe --debugger bun --mode test --cwd "$PWD" \
   --path src/example.test.ts --break src/example.ts:42 --expr used --json
 
-# Attach to a live process and detach cleanly after capturing a snapshot
-dapctl probe --debugger gdb --pid 12345 --stop-on-entry --json
+# Attach to a live process, select a caller frame, evaluate an expression, and detach cleanly
+dapctl probe --debugger gdb --pid 12345 --stop-on-entry --frame-name wait_loop --expr "(char*)secret_token" --json
 ```
 
 Use interactive daemon commands (`launch`, `attach`, `core`, `step`, `continue`,

@@ -336,6 +336,8 @@ func parseProbeFlags(args []string, stderr io.Writer) (params workflow.ProbePara
 	stopEntry := fs.Bool("stop-on-entry", false, "stop at program entry")
 	var exprs stringSliceFlag
 	fs.Var(&exprs, "expr", "expression to evaluate at stop (repeatable)")
+	frameIndex := fs.Int("frame-index", 0, "0-based stack frame index to inspect and evaluate in")
+	frameName := fs.String("frame-name", "", "substring matching stack frame function name to inspect and evaluate in")
 	maxFrames := fs.Int("max-frames", 10, "maximum stack frames to capture")
 	maxVars := fs.Int("max-vars", 50, "maximum variables per scope to capture")
 	gdbPath := fs.String("gdb", "", "path to gdb executable")
@@ -401,6 +403,7 @@ func parseProbeFlags(args []string, stderr io.Writer) (params workflow.ProbePara
 		ExceptionFilters: append([]string(nil), excFilters...),
 		StopOnEntry:      *stopEntry,
 		Expressions:      append([]string(nil), exprs...),
+		FrameName:        *frameName,
 		MaxFrames:        workflow.FlexInt(*maxFrames),
 		MaxVarsPerScope:  workflow.FlexInt(*maxVars),
 		GDBPath:          *gdbPath,
@@ -414,6 +417,10 @@ func parseProbeFlags(args []string, stderr io.Writer) (params workflow.ProbePara
 		NetCoreDbgPath:   *netcoredbg,
 		BunDAPPath:       *bunDAP,
 		BunPath:          *bunPath,
+	}
+	if flagWasSet(fs, "frame-index") {
+		fi := workflow.FlexInt(*frameIndex)
+		params.FrameIndex = &fi
 	}
 	return params, *sockFlag, flagWasSet(fs, "socket"), *noAutoSpawnFlag, *asJSONFlag, *timeoutFlag, nil
 }

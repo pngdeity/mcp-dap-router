@@ -119,15 +119,15 @@ Each GitHub Release attaches a rendered `mcp-dap-router.rb` formula with pinned
 SHA256 checksums:
 
 ```bash
-curl -fsSLO https://github.com/pngdeity/mcp-dap-router/releases/download/v0.1.0/mcp-dap-router.rb
+curl -fsSLO https://github.com/pngdeity/mcp-dap-router/releases/download/v0.2.0/mcp-dap-router.rb
 brew install ./mcp-dap-router.rb
 ```
 
 ### Go install (from source)
 
 ```bash
-go install github.com/pngdeity/mcp-dap-router/cmd/mcp-dap-router@v0.1.0
-go install github.com/pngdeity/mcp-dap-router/cmd/dapctl@v0.1.0
+go install github.com/pngdeity/mcp-dap-router/cmd/mcp-dap-router@v0.2.0
+go install github.com/pngdeity/mcp-dap-router/cmd/dapctl@v0.2.0
 ```
 
 ### Verify installed debug adapters
@@ -254,6 +254,7 @@ superseded epochs return `core.ErrStaleEpoch` distinctly from
 | [`docs/architecture.md`](docs/architecture.md) | The core/shell split, trust boundaries, why the tiers divide as they do. |
 | [`docs/verification.md`](docs/verification.md) | Running each tier by hand; what each does and does not prove.            |
 | [`docs/tiers.md`](docs/tiers.md)               | Per-tier status.                                                         |
+| [`docs/benchmark.md`](docs/benchmark.md)       | Falsification benchmark methodology, Round 1 results, and verdict.       |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md)           | Toolchain setup, and notes for anyone editing the models.                |
 | [`TASKS.md`](TASKS.md)                         | Remaining future work.                                                   |
 | [`verify/z3/README.md`](verify/z3/README.md)   | The Tier 2 proof method, its domain, its negative controls.              |

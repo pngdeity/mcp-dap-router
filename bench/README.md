@@ -1,7 +1,9 @@
 # Falsification benchmark harness
 
 Reproducible harness for testing whether `dapctl probe` or interactive `dapctl`
-stepping outperforms plain shell/test loops on stratified debugging tasks.
+stepping outperforms plain shell/test loops on stratified debugging tasks. See
+[`docs/benchmark.md`](../docs/benchmark.md) for methodology, Round 1 empirical
+results, fixture verification notes, and the current verdict.
 
 ## Tasks (`tasks.json`)
 
@@ -16,6 +18,12 @@ stepping outperforms plain shell/test loops on stratified debugging tasks.
 4. **`bun-closure-sourcemap`**: TypeScript module running 5,000 iterations of a
    non-linear closure state update; asks for captured `bias` when
    `step === 3141` (inline source map via `bun-dap`).
+5. **`dotnet-live-attach`**: Live `.NET 10` process (`netcoredbg`) holding a
+   random stdin-fed `secretToken` inside `Tick` (no token on disk, argv, or
+   env).
+6. **`bun-live-attach`**: Live Bun process exposing `--inspect` over WebSocket
+   (`bun-dap`) holding a random stdin-fed `secretToken` closure variable inside
+   `tick`.
 
 ## Arms
 

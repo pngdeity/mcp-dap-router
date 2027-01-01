@@ -9,6 +9,46 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
+### Added
+
+- Bun backend (`adapter.BunBackend`) driving standalone `bun-dap` over stdio for
+  TypeScript scripts, `bun test`, source-mapped breakpoints, and WebSocket
+  attach (8 total backends); pinned `bun-dap v0.1.0` in CI.
+- One-shot headless inspection (`workflow.Service.Probe`, in-process
+  `dapctl probe`, daemon `"probe"` RPC, and MCP `debug_probe` — 24 tools total)
+  with bounded frames/variables, `TruncatedScopes`, `ExceptionInfo`,
+  per-expression error isolation, guaranteed `Stop`/`Detach` cleanup, and
+  caller-frame selection (`--frame-name` / `--frame-index`).
+- Initial `ExceptionFilters` support on `LaunchParams`, `AttachParams`, and
+  `ProbeParams` (configured before `configurationDone` and preserved across
+  `Restart`).
+- Reproducible falsification benchmark harness (`bench/`) and recorded
+  methodology, Round 1 empirical scorecard, Round 2 fixture verification, and
+  honest verdict in [`docs/benchmark.md`](docs/benchmark.md).
+
+### Changed
+
+- Reframed `README.md`, `docs/architecture.md`, `skills/dapctl/SKILL.md`, and
+  CLI/daemon doc comments to lead with `dapctl probe`, drop "zero-context-tax"
+  and moat framing, accurately bound Z3/TLA+ vs shell/adapter guarantees, and
+  clarify that `sessionId` is `core.ServerID` (stable across `restart`) while
+  handle IDs are epoch-scoped `core.VirtualID`s.
+
+### Fixed
+
+- Propagated per-request client deadlines (`timeout_ms`) across daemon JSON-RPC
+  requests so `--timeout` values both below and above 30s apply accurately
+  instead of being clamped to `workflow`'s 30s `defaultOpTimeout`.
+- Tracked per-thread stop state (`stoppedThreads`) in `internal/shell/router`
+  and honored `allThreadsContinued: false` on `ContinuedEvent` and
+  `ContinueResponse`, tombstoning frames/variables only once no threads remain
+  stopped.
+- Updated MCP `debug_evaluate` tool annotations from `DestructiveHint: false`
+  to `execAnnotations(true)` (`DestructiveHint: true, IdempotentHint: false,
+  OpenWorldHint: true`).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
@@ -103,5 +143,6 @@
   `*Response` bodies, and pointer optional scalars (preserving `frameId: 0`).
 - Enabled Tier 1 `lifecycle-clean` with `OutboxDrains` liveness in `tools/verify`.
 
-[Unreleased]: https://github.com/pngdeity/mcp-dap-router/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/pngdeity/mcp-dap-router/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/pngdeity/mcp-dap-router/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/pngdeity/mcp-dap-router/releases/tag/v0.1.0

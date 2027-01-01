@@ -166,6 +166,139 @@ func TestProbeTruncationExceptionFiltersEvalIsolationAndCleanup(t *testing.T) {
 	}
 }
 
+func TestProbeFrameSelection(t *testing.T) {
+	factory := func(cfg BackendConfig) (adapter.Backend, error) {
+		c1, c2 := net.Pipe()
+		sc := dapwire.NewConn(c2)
+		go func() {
+			defer sc.Close()
+			var evSeq int32 = 100
+			var respSeq int32 = 1
+			sendResp := func(reqSeq int32, cmd string, ok bool, msg string, body any) {
+				respSeq++
+				b, _ := dapwire.BuildResponse(respSeq, reqSeq, cmd, ok, msg, body)
+				_ = sc.WriteRaw(b)
+			}
+			for {
+				env, raw, err := sc.ReadEnvelope()
+				if err != nil {
+					return
+				}
+				switch env.Command {
+				case "initialize":
+					sendResp(env.Seq, env.Command, true, "", map[string]any{"supportsConfigurationDoneRequest": true})
+					evSeq++
+					ev, _ := dapwire.BuildEvent(evSeq, "initialized", nil)
+					_ = sc.WriteRaw(ev)
+				case "configurationDone":
+					sendResp(env.Seq, env.Command, true, "", nil)
+					evSeq++
+					ev, _ := dapwire.BuildEvent(evSeq, "stopped", map[string]any{"reason": "pause", "threadId": 1})
+					_ = sc.WriteRaw(ev)
+				case "stackTrace":
+					sendResp(env.Seq, env.Command, true, "", map[string]any{
+						"stackFrames": []map[string]any{
+							{"id": 0, "name": "clock_nanosleep", "line": 0, "column": 0},
+							{"id": 1, "name": "wait_loop", "line": 18, "column": 1},
+							{"id": 2, "name": "main", "line": 27, "column": 1},
+						},
+					})
+				case "scopes":
+					var req struct {
+						Arguments struct {
+							FrameID int `json:"frameId"`
+						} `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					if req.Arguments.FrameID == 1 {
+						sendResp(env.Seq, env.Command, true, "", map[string]any{
+							"scopes": []map[string]any{{"name": "WaitLocals", "variablesReference": 9}},
+						})
+					} else {
+						sendResp(env.Seq, env.Command, true, "", map[string]any{
+							"scopes": []map[string]any{{"name": "SleepLocals", "variablesReference": 7}},
+						})
+					}
+				case "variables":
+					sendResp(env.Seq, env.Command, true, "", map[string]any{
+						"variables": []map[string]any{{"name": "secret", "value": "TOK-OK", "type": "char*"}},
+					})
+				case "evaluate":
+					var req struct {
+						Arguments struct {
+							FrameID int `json:"frameId"`
+						} `json:"arguments"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					if req.Arguments.FrameID == 1 {
+						sendResp(env.Seq, env.Command, true, "", map[string]any{"result": "TOK-OK", "type": "char*"})
+					} else {
+						sendResp(env.Seq, env.Command, false, "wrong frame", nil)
+					}
+				case "disconnect":
+					sendResp(env.Seq, env.Command, true, "", nil)
+					return
+				default:
+					sendResp(env.Seq, env.Command, true, "", nil)
+				}
+			}
+		}()
+		return &adapter.PipeBackend{RWC: c1, ID: "probe-frame", Cwd: cfg.Cwd}, nil
+	}
+
+	r := router.New()
+	svc := New(r, factory)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// By FrameName.
+	res, err := svc.Probe(ctx, ProbeParams{
+		Debugger:    "gdb",
+		Mode:        "binary",
+		Path:        "/tmp/fake",
+		FrameName:   "wait_loop",
+		Expressions: []string{"secret"},
+	})
+	if err != nil {
+		t.Fatalf("Probe FrameName: %v", err)
+	}
+	if res.SelectedFrameIndex != 1 {
+		t.Fatalf("expected SelectedFrameIndex=1, got %d", res.SelectedFrameIndex)
+	}
+	if len(res.Scopes) != 1 || res.Scopes[0].Name != "WaitLocals" {
+		t.Fatalf("expected WaitLocals scope for frame 1, got %+v", res.Scopes)
+	}
+	if len(res.Evaluations) != 1 || res.Evaluations[0].Result != "TOK-OK" {
+		t.Fatalf("expected secret=TOK-OK evaluated in frame 1, got %+v", res.Evaluations)
+	}
+
+	// By FrameIndex.
+	idx := FlexInt(1)
+	resIdx, err := svc.Probe(ctx, ProbeParams{
+		Debugger:    "gdb",
+		Mode:        "binary",
+		Path:        "/tmp/fake",
+		FrameIndex:  &idx,
+		Expressions: []string{"secret"},
+	})
+	if err != nil || resIdx.SelectedFrameIndex != 1 || resIdx.Evaluations[0].Result != "TOK-OK" {
+		t.Fatalf("Probe FrameIndex: res=%+v err=%v", resIdx, err)
+	}
+
+	// Missing FrameName returns clean error and still cleans up.
+	if _, err := svc.Probe(ctx, ProbeParams{
+		Debugger:  "gdb",
+		Mode:      "binary",
+		Path:      "/tmp/fake",
+		FrameName: "does_not_exist",
+	}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected not found error for missing frameName, got %v", err)
+	}
+	if len(r.ListSessions()) != 0 {
+		t.Fatalf("expected 0 active sessions after failed FrameName probe, got %+v", r.ListSessions())
+	}
+}
+
 func TestProbeCleansUpOnContextError(t *testing.T) {
 	factory := func(cfg BackendConfig) (adapter.Backend, error) {
 		c1, c2 := net.Pipe()
