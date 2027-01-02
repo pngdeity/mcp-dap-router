@@ -12,9 +12,10 @@ and imperative shell:
 Built for the narrow band of bugs where test-and-log loops fall short: native
 crashes, tight-loop conditional breakpoints, live process attach, and managed
 runtimes without standalone debug CLIs (`.NET` via `netcoredbg`, Bun via
-`bun-dap`). Supports GDB (14+/16+/18+), LLDB (`lldb-dap`), Delve, Python
-(`debugpy`), Node.js/TypeScript (`vscode-js-debug`), Bun (`bun-dap`), Bash, and
-`.NET` (`netcoredbg`).
+`bun-dap`, Java/Kotlin/JVM via standalone `jdwp-dap`). Supports GDB (14+/16+/18+),
+LLDB (`lldb-dap`), Delve, Python (`debugpy`), Node.js/TypeScript
+(`vscode-js-debug`), Bun (`bun-dap`), Bash, `.NET` (`netcoredbg`), and Java/JVM
+(`jdwp-dap`).
 
 Its pure ID allocator is proved with Z3 and its abstract lifecycle/custody
 models are checked with TLA+ (TLC + Apalache). The imperative shell, workflow
@@ -67,7 +68,7 @@ internal/contract/  Conformance bridge: embeds core.json and asserts internal/co
 internal/protocol/  Generated DAP 1.71.0 types (232 types) and dispatch tables
 internal/shell/
   dapwire/          Content-Length framing & typed envelope codec
-  adapter/          GDB, LLDB, Delve, Python (debugpy), Node/TS (js-debug), Bun (bun-dap), Bash, .NET, and Pipe backends
+  adapter/          GDB, LLDB, Delve, Python (debugpy), Node/TS (js-debug), Bun (bun-dap), Bash, .NET, Java/JVM (jdwp-dap), and Pipe backends
   router/           Atomic pending[seq] custody router & multi-server supervisor
   workflow/         Shared macro-operations, VirtualID mapping, source snippets, restart, FlexInt
   mcp/              Thin MCP server (24 tools, 2 prompts) with Code Mode schemas & ownership

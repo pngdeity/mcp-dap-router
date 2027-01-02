@@ -1,6 +1,6 @@
 ---
 name: dapctl
-description: One-shot DAP state snapshots (`dapctl probe`) and interactive debugging (.NET/C#, C/C++/GDB & LLDB, Go/Delve, Python/debugpy, Node.js/TypeScript, Bun/bun-dap, Bash) via mcp-dap-router.
+description: One-shot DAP state snapshots (`dapctl probe`) and interactive debugging (.NET/C#, Java/Kotlin/JVM via JDWP, C/C++/GDB & LLDB, Go/Delve, Python/debugpy, Node.js/TypeScript, Bun/bun-dap, Bash) via mcp-dap-router.
 ---
 
 # `dapctl` — one-shot and interactive DAP debugging
@@ -9,7 +9,8 @@ Prefer failing tests, logs, or targeted assertions for ordinary logic bugs.
 Reach for `dapctl` when you need runtime state from a compiled binary, a tight
 loop with a conditional breakpoint, a live process attach, a post-mortem core
 dump, or a managed runtime without a standalone debug CLI (`.NET` via
-`netcoredbg`, Bun via `bun-dap`).
+`netcoredbg`, Bun via `bun-dap`, Java/Kotlin/JVM via standalone `jdwp-dap`
+without `jdt.ls`).
 
 ## Start with `dapctl probe`
 
@@ -28,6 +29,10 @@ dapctl probe --debugger bun --mode test --cwd "$PWD" \
 
 # Attach to a live process, select a caller frame, evaluate an expression, and detach cleanly
 dapctl probe --debugger gdb --pid 12345 --stop-on-entry --frame-name wait_loop --expr "(char*)secret_token" --json
+
+# Attach to a JVM started with -agentlib:jdwp=... (no jdt.ls; read-only dotted paths)
+dapctl probe --debugger java --host 127.0.0.1 --port 5005 \
+  --break "$PWD/App.java:42" --expr order.items[0].code --json
 ```
 
 Use interactive daemon commands (`launch`, `attach`, `core`, `step`, `continue`,

@@ -73,7 +73,8 @@ jobs:
             bin/js-debug
             bin/netcoredbg
             bin/bun-dap
-          key: adapters-${{ runner.os }}-${{ runner.arch }}-py${{ steps.pyver.outputs.version }}-dlv1.28.0-debugpy1.8.23-jsdebug1.151.0-netcoredbg3.2.0-1092-bundap-v0.1.0
+            bin/jdwp-dap
+          key: adapters-${{ runner.os }}-${{ runner.arch }}-py${{ steps.pyver.outputs.version }}-dlv1.28.0-debugpy1.8.23-jsdebug1.151.0-netcoredbg3.2.0-1092-bundap-v0.1.0-jdwpdap-v0.1.1
       - name: Install Delve v1.28.0
         if: steps.adapters-cache.outputs.cache-hit != 'true'
         run: |
@@ -84,6 +85,11 @@ jobs:
         run: |
           mkdir -p bin
           GOBIN="$PWD/bin" go install github.com/pngdeity/bun-dap/cmd/bun-dap@v0.1.0
+      - name: Install jdwp-dap (v0.1.1)
+        if: steps.adapters-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p bin
+          GOBIN="$PWD/bin" go install github.com/pngdeity/jdwp-dap/cmd/jdwp-dap@v0.1.1
       - name: Install debugpy 1.8.23
         if: steps.adapters-cache.outputs.cache-hit != 'true'
         run: |

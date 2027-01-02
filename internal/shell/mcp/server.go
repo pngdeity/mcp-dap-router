@@ -318,7 +318,7 @@ func (s *Server) registerTools() {
 func (s *Server) registerLifecycleTools() {
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_launch",
-		Description: "Spawn a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bun/bun-dap, bash, or dotnet/netcoredbg) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
+		Description: "Spawn a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bun/bun-dap, bash, dotnet/netcoredbg, or java/jdwp-dap) and run to entry or first breakpoint. Returns virtualized session/thread/frame IDs.",
 		Annotations: execAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.LaunchParams) (*mcp.CallToolResult, workflow.StopResult, error) {
 		return s.handleLaunch(ctx, callerFromRequest(req), in)
@@ -326,7 +326,7 @@ func (s *Server) registerLifecycleTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_attach",
-		Description: "Attach a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bun/bun-dap, or dotnet/netcoredbg) to a live process ID or remote target (host/port/target).",
+		Description: "Attach a new isolated DAP debug session (gdb, lldb, delve, python/debugpy, node/js-debug, bun/bun-dap, dotnet/netcoredbg, or java/jdwp-dap) to a live process ID or remote target (host/port/target).",
 		Annotations: execAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in workflow.AttachParams) (*mcp.CallToolResult, workflow.StopResult, error) {
 		return s.handleAttach(ctx, callerFromRequest(req), in)
@@ -342,7 +342,7 @@ func (s *Server) registerLifecycleTools() {
 
 	mcp.AddTool(s.mcp, &mcp.Tool{
 		Name:        "debug_probe",
-		Description: "One-shot headless inspection: launch, attach, or open a core dump, apply breakpoints or exception filters, wait for first stop, capture bounded stack/scopes/locals and optional expression evaluations, and always stop or detach before returning.",
+		Description: "One-shot headless inspection (gdb, lldb, delve, python/debugpy, node/js-debug, bun/bun-dap, bash, dotnet/netcoredbg, or java/jdwp-dap): launch, attach, or open a core dump, apply breakpoints or exception filters, wait for first stop, capture bounded stack/scopes/locals and optional expression evaluations, and always stop or detach before returning.",
 		Annotations: execAnnotations(true),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in workflow.ProbeParams) (*mcp.CallToolResult, workflow.ProbeResult, error) {
 		return s.handleProbe(ctx, in)

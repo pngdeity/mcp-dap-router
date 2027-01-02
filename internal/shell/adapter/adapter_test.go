@@ -499,3 +499,48 @@ func TestBunBackendArgsAndResolution(t *testing.T) {
 		t.Fatalf("ResolveBunDAPPath env: %q %v", got, err)
 	}
 }
+
+func TestJDWPBackendArgsAndResolution(t *testing.T) {
+	b := &JDWPBackend{JavaPath: "/usr/bin/java", Cwd: "/tmp/work", Env: map[string]string{"FOO": "bar"}}
+	if b.AdapterID() != "java" || b.LaunchAfterConfiguration() || b.CoreRequestType() != "launch" {
+		t.Fatalf("unexpected JDWPBackend metadata")
+	}
+	if _, err := b.LaunchArgs("module", "/app.jar", false, nil); err == nil {
+		t.Fatal("expected unsupported mode error for java")
+	}
+	jarArgs, err := b.LaunchArgs("binary", "/tmp/work/app.jar", true, []string{"--flag"})
+	if err != nil || jarArgs["jar"] != "/tmp/work/app.jar" || jarArgs["cwd"] != "/tmp/work" || jarArgs["javaPath"] != "/usr/bin/java" || jarArgs["stopOnEntry"] != true {
+		t.Fatalf("unexpected jar LaunchArgs: %#v err=%v", jarArgs, err)
+	}
+	clsArgs, err := b.LaunchArgs("binary", "/tmp/work/App.class", false, nil)
+	if err != nil || clsArgs["classpath"] != "/tmp/work" || clsArgs["mainClass"] != "App" {
+		t.Fatalf("unexpected class LaunchArgs: %#v err=%v", clsArgs, err)
+	}
+	mainArgs, err := b.LaunchArgs("binary", "/tmp/work/App", false, nil)
+	if err != nil || mainArgs["classpath"] != "/tmp/work" || mainArgs["mainClass"] != "App" {
+		t.Fatalf("unexpected mainClass LaunchArgs: %#v err=%v", mainArgs, err)
+	}
+	if _, err := b.AttachArgs(1234, "", false); err == nil {
+		t.Fatal("expected error when attaching to JDWP by PID without host/port")
+	}
+	hpAttach, err := (&JDWPBackend{RemoteAddr: "127.0.0.1:5005", SourcePaths: []string{"/src"}}).AttachArgs(0, "", true)
+	if err != nil || hpAttach["host"] != "127.0.0.1" || hpAttach["port"] != 5005 || hpAttach["stopOnEntry"] != true {
+		t.Fatalf("unexpected RemoteAddr AttachArgs: %#v err=%v", hpAttach, err)
+	}
+	portAttach, err := (&JDWPBackend{Port: 5006}).AttachArgs(0, "", false)
+	if err != nil || portAttach["host"] != "127.0.0.1" || portAttach["port"] != 5006 {
+		t.Fatalf("unexpected Port AttachArgs: %#v err=%v", portAttach, err)
+	}
+	if _, err := b.CoreArgs("/app.jar", "/core"); err == nil {
+		t.Fatal("expected core error for java")
+	}
+	got, err := ResolveJDWPDAPPath("/custom/jdwp-dap")
+	if err != nil || got != "/custom/jdwp-dap" {
+		t.Fatalf("ResolveJDWPDAPPath explicit: %q %v", got, err)
+	}
+	t.Setenv("JDWP_DAP_PATH", "/env/jdwp-dap")
+	got, err = ResolveJDWPDAPPath("")
+	if err != nil || got != "/env/jdwp-dap" {
+		t.Fatalf("ResolveJDWPDAPPath env: %q %v", got, err)
+	}
+}

@@ -351,6 +351,8 @@ func parseProbeFlags(args []string, stderr io.Writer) (params workflow.ProbePara
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
 	bunDAP := fs.String("bun-dap", "", "path to bun-dap executable")
 	bunPath := fs.String("bun", "", "path to bun executable")
+	jdwpDAP := fs.String("jdwp-dap", "", "path to jdwp-dap executable")
+	javaPath := fs.String("java", "", "path to java executable")
 	timeoutFlag := fs.Duration("timeout", defaultClientTimeout, "probe timeout")
 	noAutoSpawnFlag := fs.Bool("no-autospawn", false, "do not auto-start daemon when --socket is set")
 	asJSONFlag := fs.Bool("json", false, "output JSON")
@@ -417,6 +419,8 @@ func parseProbeFlags(args []string, stderr io.Writer) (params workflow.ProbePara
 		NetCoreDbgPath:   *netcoredbg,
 		BunDAPPath:       *bunDAP,
 		BunPath:          *bunPath,
+		JDWPDAPPath:      *jdwpDAP,
+		JavaPath:         *javaPath,
 	}
 	if flagWasSet(fs, "frame-index") {
 		fi := workflow.FlexInt(*frameIndex)
@@ -482,6 +486,8 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
 	bunDAP := fs.String("bun-dap", "", "path to bun-dap executable")
 	bunPath := fs.String("bun", "", "path to bun executable")
+	jdwpDAP := fs.String("jdwp-dap", "", "path to jdwp-dap executable")
+	javaPath := fs.String("java", "", "path to java executable")
 	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -534,6 +540,8 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		NetCoreDbgPath:  *netcoredbg,
 		BunDAPPath:      *bunDAP,
 		BunPath:         *bunPath,
+		JDWPDAPPath:     *jdwpDAP,
+		JavaPath:        *javaPath,
 	}, &res)
 	if err != nil {
 		return err
@@ -544,7 +552,7 @@ func cmdLaunch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("attach", stderr)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Unix socket path")
-	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, bun, or dotnet")
+	debugger := fs.String("debugger", "gdb", "debugger: gdb, lldb, delve, python, node, bun, dotnet, or java")
 	pid := fs.Int("pid", 0, "process ID")
 	host := fs.String("host", "", "remote debug server host")
 	port := fs.String("port", "", "remote debug server port")
@@ -561,6 +569,8 @@ func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	netcoredbg := fs.String("netcoredbg", "", "path to netcoredbg executable")
 	bunDAP := fs.String("bun-dap", "", "path to bun-dap executable")
 	bunPath := fs.String("bun", "", "path to bun executable")
+	jdwpDAP := fs.String("jdwp-dap", "", "path to jdwp-dap executable")
+	javaPath := fs.String("java", "", "path to java executable")
 	timeout := fs.Duration("timeout", defaultClientTimeout, "client RPC timeout")
 	noAutoSpawn := fs.Bool("no-autospawn", false, "do not auto-start daemon if socket is unreachable")
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -592,6 +602,8 @@ func cmdAttach(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		NetCoreDbgPath: *netcoredbg,
 		BunDAPPath:     *bunDAP,
 		BunPath:        *bunPath,
+		JDWPDAPPath:    *jdwpDAP,
+		JavaPath:       *javaPath,
 	}, &res)
 	if err != nil {
 		return err

@@ -26,8 +26,8 @@ func TestParseGDBMajor(t *testing.T) {
 
 func TestProbeAdapters(t *testing.T) {
 	res := ProbeAdapters(context.Background())
-	if res.Total != 8 || len(res.Adapters) != 8 {
-		t.Fatalf("expected 8 adapters, got total=%d len=%d", res.Total, len(res.Adapters))
+	if res.Total != 9 || len(res.Adapters) != 9 {
+		t.Fatalf("expected 9 adapters, got total=%d len=%d", res.Total, len(res.Adapters))
 	}
 	if res.Ready < 0 || res.Ready > res.Total {
 		t.Fatalf("invalid ready count %d/%d", res.Ready, res.Total)
@@ -39,7 +39,7 @@ func TestProbeAdapters(t *testing.T) {
 			t.Errorf("adapter %q missing runtimes or install hint: %+v", a.Name, a)
 		}
 	}
-	for _, want := range []string{"gdb", "lldb", "delve", "python", "node", "bun", "dotnet", "bash"} {
+	for _, want := range []string{"gdb", "lldb", "delve", "python", "node", "bun", "dotnet", "java", "bash"} {
 		if !seen[want] {
 			t.Errorf("missing expected adapter %q", want)
 		}

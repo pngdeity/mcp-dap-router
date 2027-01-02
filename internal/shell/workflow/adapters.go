@@ -68,7 +68,7 @@ func (*Service) Adapters(ctx context.Context) *AdaptersResult {
 	return ProbeAdapters(ctx)
 }
 
-// ProbeAdapters checks all eight supported DAP backends using the same
+// ProbeAdapters checks all nine supported DAP backends using the same
 // discovery rules as DefaultBackendFactory without mutating state or spawning
 // persistent processes.
 func ProbeAdapters(ctx context.Context) *AdaptersResult {
@@ -83,6 +83,7 @@ func ProbeAdapters(ctx context.Context) *AdaptersResult {
 		probeNode(ctx),
 		probeBun(ctx),
 		probeDotnet(ctx),
+		probeJava(ctx),
 		probeBash(ctx),
 	}
 	ready := 0
@@ -297,6 +298,53 @@ func probeBun(ctx context.Context) AdapterStatus {
 	}
 	if dapErr != nil {
 		st.Path = bunPath
+		st.Error = dapErr.Error()
+		return st
+	}
+	st.Path = dapPath
+	st.Available = true
+	return st
+}
+
+func probeJava(ctx context.Context) AdapterStatus {
+	st := AdapterStatus{
+		Name:     "java",
+		Aliases:  []string{"jdwp", "jvm", "kotlin"},
+		Runtimes: "Java, Kotlin, JVM (JDWP)",
+		Install:  "install a JDK (java) and jdwp-dap (go install github.com/pngdeity/jdwp-dap/cmd/jdwp-dap@latest)",
+		EnvVars:  []string{"JDWP_DAP_PATH"},
+	}
+	dapPath, dapErr := adapter.ResolveJDWPDAPPath("")
+	javaPath, javaErr := exec.LookPath("java")
+	var vers []string
+	if javaErr == nil {
+		if out, vErr := runProbeOutput(ctx, javaPath, "-version"); vErr == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				line = strings.TrimSpace(line)
+				if line != "" && !strings.HasPrefix(line, "NOTE:") {
+					vers = append(vers, line)
+					break
+				}
+			}
+		}
+	}
+	if dapErr == nil {
+		if out, vErr := runProbeOutput(ctx, dapPath, "--version"); vErr == nil {
+			vers = append(vers, firstNonEmptyLine(out))
+		}
+	}
+	st.Version = strings.Join(vers, ", ")
+	if dapErr != nil && javaErr != nil {
+		st.Error = fmt.Sprintf("java not found in PATH; %v", dapErr)
+		return st
+	}
+	if javaErr != nil {
+		st.Path = dapPath
+		st.Error = "java not found in PATH"
+		return st
+	}
+	if dapErr != nil {
+		st.Path = javaPath
 		st.Error = dapErr.Error()
 		return st
 	}

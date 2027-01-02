@@ -66,6 +66,8 @@ type LaunchParams struct {
 	NetCoreDbgPath   string            `json:"netcoredbgPath,omitempty"`
 	BunDAPPath       string            `json:"bunDapPath,omitempty"`
 	BunPath          string            `json:"bunPath,omitempty"`
+	JDWPDAPPath      string            `json:"jdwpDapPath,omitempty"`
+	JavaPath         string            `json:"javaPath,omitempty"`
 }
 
 // AttachParams configures attaching to a live process or remote debug target.
@@ -89,6 +91,8 @@ type AttachParams struct {
 	NetCoreDbgPath   string           `json:"netcoredbgPath,omitempty"`
 	BunDAPPath       string           `json:"bunDapPath,omitempty"`
 	BunPath          string           `json:"bunPath,omitempty"`
+	JDWPDAPPath      string           `json:"jdwpDapPath,omitempty"`
+	JavaPath         string           `json:"javaPath,omitempty"`
 }
 
 // CoreParams configures post-mortem core dump debugging.
@@ -743,6 +747,8 @@ type BackendConfig struct {
 	NetCoreDbgPath  string
 	BunDAPPath      string
 	BunPath         string
+	JDWPDAPPath     string
+	JavaPath        string
 }
 
 // BackendFactory constructs an adapter.Backend for a requested session.
@@ -863,7 +869,31 @@ func newBunBackend(cfg BackendConfig) (adapter.Backend, error) {
 	}, nil
 }
 
-// DefaultBackendFactory constructs GDB, LLDB, Delve, Python, Node/TS, Bun, Bash, or .NET backends.
+func newJDWPBackend(cfg BackendConfig) (adapter.Backend, error) {
+	var remoteAddr string
+	var port int
+	if cfg.Mode == "attach" && cfg.ProcessID <= 0 {
+		remoteAddr = cfg.RemoteTarget
+		if remoteAddr == "" && cfg.Port != "" {
+			p, err := strconv.Atoi(cfg.Port)
+			if err != nil || p <= 0 || p > 65535 {
+				return nil, fmt.Errorf("invalid JDWP port %q", cfg.Port)
+			}
+			port = p
+		}
+	}
+	return &adapter.JDWPBackend{
+		JDWPDAPPath: cfg.JDWPDAPPath,
+		JavaPath:    cfg.JavaPath,
+		Cwd:         cfg.Cwd,
+		Env:         cfg.Env,
+		Host:        cfg.Host,
+		Port:        port,
+		RemoteAddr:  remoteAddr,
+	}, nil
+}
+
+// DefaultBackendFactory constructs GDB, LLDB, Delve, Python, Node/TS, Bun, Bash, .NET, or Java/JDWP backends.
 func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 	name := strings.ToLower(strings.TrimSpace(cfg.Debugger))
 	if name == "" {
@@ -912,8 +942,10 @@ func DefaultBackendFactory(cfg BackendConfig) (adapter.Backend, error) {
 		}, nil
 	case "bun", "bun-dap":
 		return newBunBackend(cfg)
+	case "java", "jdwp", "jvm", "kotlin":
+		return newJDWPBackend(cfg)
 	default:
-		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, lldb, delve, python, node, bun, bash, or dotnet)", cfg.Debugger)
+		return nil, fmt.Errorf("unsupported debugger %q (expected gdb, lldb, delve, python, node, bun, bash, dotnet, or java)", cfg.Debugger)
 	}
 }
 
@@ -976,6 +1008,8 @@ func (s *Service) Launch(ctx context.Context, p LaunchParams) (*StopResult, erro
 		NetCoreDbgPath:  p.NetCoreDbgPath,
 		BunDAPPath:      p.BunDAPPath,
 		BunPath:         p.BunPath,
+		JDWPDAPPath:     p.JDWPDAPPath,
+		JavaPath:        p.JavaPath,
 	}
 	b, err := s.factory(bCfg)
 	if err != nil {
@@ -1014,6 +1048,8 @@ func (s *Service) Attach(ctx context.Context, p AttachParams) (*StopResult, erro
 		NetCoreDbgPath: p.NetCoreDbgPath,
 		BunDAPPath:     p.BunDAPPath,
 		BunPath:        p.BunPath,
+		JDWPDAPPath:    p.JDWPDAPPath,
+		JavaPath:       p.JavaPath,
 	}
 	b, err := s.factory(bCfg)
 	if err != nil {

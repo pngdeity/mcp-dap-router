@@ -48,6 +48,8 @@ type ProbeParams struct {
 	NetCoreDbgPath   string            `json:"netcoredbgPath,omitempty"`
 	BunDAPPath       string            `json:"bunDapPath,omitempty"`
 	BunPath          string            `json:"bunPath,omitempty"`
+	JDWPDAPPath      string            `json:"jdwpDapPath,omitempty"`
+	JavaPath         string            `json:"javaPath,omitempty"`
 }
 
 // ProbeEvaluation records the outcome of one expression evaluated at the probe stop.
@@ -214,6 +216,8 @@ func (s *Service) startProbeTarget(ctx context.Context, p ProbeParams) (stopRes 
 			NetCoreDbgPath:   p.NetCoreDbgPath,
 			BunDAPPath:       p.BunDAPPath,
 			BunPath:          p.BunPath,
+			JDWPDAPPath:      p.JDWPDAPPath,
+			JavaPath:         p.JavaPath,
 		})
 		return stopRes, "attach", true, err
 
@@ -241,6 +245,8 @@ func (s *Service) startProbeTarget(ctx context.Context, p ProbeParams) (stopRes 
 			NetCoreDbgPath:   p.NetCoreDbgPath,
 			BunDAPPath:       p.BunDAPPath,
 			BunPath:          p.BunPath,
+			JDWPDAPPath:      p.JDWPDAPPath,
+			JavaPath:         p.JavaPath,
 		})
 		return stopRes, "launch", false, err
 	}
