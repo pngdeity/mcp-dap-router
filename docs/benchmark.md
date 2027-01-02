@@ -106,31 +106,91 @@ All 6 fixtures passed `python3 bench/run.py --verify-fixtures` with 0 LLM calls:
 - `bun-live-attach`: `dapctl probe bun` attached/detached
   `ws://127.0.0.1:53825/debug` and read `TOK-F6FBB4D4`.
 
-### Round 2 live sweep status
+## Round 2 results (`deepseek/deepseek-flash#high`, 2027-01-01)
 
-The Round 2 live 18-run LLM sweep could not execute in this environment because
-`opencode auth list` returned `No authenticated integrations`
-(`provider.no-route: Model unavailable: deepseek/deepseek-flash`). Once OpenCode
-provider auth is active, run:
+Source artifacts: `bench/results/run-20270102T000557Z.{json,md}` (git-ignored).
+18 runs total (6 tasks × 3 arms), 17/18 PASS, recorded cost `$0.04503`
+(excluding the unrecorded cost of the timed-out `dotnet-live-attach` / `shell`
+run, whose stdout JSONL stream did not flush before timeout).
 
-```bash
-python3 bench/run.py --arm shell probe interactive --model deepseek/deepseek-flash#high
-```
+| Task                    | Arm           | Pass | Wall (s) | Tools | Input tok | Output tok | Cache read | Cost ($) | Answer         |
+| ----------------------- | ------------- | ---- | -------- | ----- | --------- | ---------- | ---------- | -------- | -------------- |
+| `logic-ts-offbyone`     | `shell`       | PASS | 4.54     | 1     | 5902      | 63         | 16768      | 0.00100  | `4`            |
+| `logic-ts-offbyone`     | `probe`       | PASS | 5.44     | 2     | 6372      | 116        | 28032      | 0.00111  | `4`            |
+| `logic-ts-offbyone`     | `interactive` | PASS | 5.70     | 2     | 6075      | 109        | 28288      | 0.00109  | `4`            |
+| `c-loop-corruption`     | `shell`       | PASS | 17.20    | 3     | 6463      | 384        | 41216      | 0.00161  | `3674868451`   |
+| `c-loop-corruption`     | `probe`       | PASS | 8.09     | 3     | 6413      | 339        | 40576      | 0.00155  | `3674868451`   |
+| `c-loop-corruption`     | `interactive` | PASS | 19.08    | 5     | 10385     | 378        | 71936      | 0.00222  | `3674868451`   |
+| `live-attach-hang`      | `shell`       | PASS | 10.71    | 4     | 8223      | 396        | 56192      | 0.00179  | `TOK-EB64405E` |
+| `live-attach-hang`      | `probe`       | PASS | 8.07     | 4     | 8540      | 330        | 43904      | 0.00169  | `TOK-E1F2F77C` |
+| `live-attach-hang`      | `interactive` | PASS | 14.52    | 9     | 11618     | 621        | 123136     | 0.00281  | `TOK-4885A138` |
+| `bun-closure-sourcemap` | `shell`       | PASS | 9.81     | 4     | 6534      | 380        | 52224      | 0.00154  | `2100301872`   |
+| `bun-closure-sourcemap` | `probe`       | PASS | 7.02     | 2     | 6281      | 197        | 28416      | 0.00141  | `2100301872`   |
+| `bun-closure-sourcemap` | `interactive` | PASS | 12.18    | 4     | 6596      | 310        | 52224      | 0.00149  | `2100301872`   |
+| `dotnet-live-attach`    | `shell`       | FAIL | 182.02   | 0     | 0         | 0          | 0          | 0.00000  | `TIMEOUT`      |
+| `dotnet-live-attach`    | `probe`       | PASS | 10.80    | 4     | 9640      | 309        | 58752      | 0.00192  | `TOK-C75A1075` |
+| `dotnet-live-attach`    | `interactive` | PASS | 10.57    | 4     | 8976      | 300        | 58368      | 0.00180  | `TOK-58D76E3E` |
+| `bun-live-attach`       | `shell`       | PASS | 85.17    | 26    | 15047     | 5259       | 460544     | 0.00931  | `TOK-537D9BDD` |
+| `bun-live-attach`       | `probe`       | PASS | 14.06    | 7     | 12645     | 571        | 93184      | 0.00265  | `TOK-185E3CAD` |
+| `bun-live-attach`       | `interactive` | PASS | 42.14    | 38    | 36334     | 2811       | 438144     | 0.01002  | `TOK-01B6FC96` |
+
+### Round 2 totals by arm (all 6 tasks)
+
+| Arm           | Pass | Wall (s) | Tools | Input tok | Output tok | Cache read | Cost ($) |
+| ------------- | ---- | -------- | ----- | --------- | ---------- | ---------- | -------- |
+| `shell`       | 5/6  | 309.43   | 38    | 42169     | 6482       | 626944     | 0.01526  |
+| `probe`       | 6/6  | 53.48    | 22    | 49891     | 1862       | 292864     | 0.01034  |
+| `interactive` | 6/6  | 104.18   | 62    | 79984     | 4529       | 772096     | 0.01943  |
+
+### Round 2 subgroup breakdown
+
+**First 4 tasks (`logic-ts-offbyone`, `c-loop-corruption`, `live-attach-hang`, `bun-closure-sourcemap`):**
+
+| Arm           | Pass | Wall (s) | Tools | Input tok | Output tok | Cache read | Cost ($) |
+| ------------- | ---- | -------- | ----- | --------- | ---------- | ---------- | -------- |
+| `shell`       | 4/4  | 42.25    | 12    | 27122     | 1223       | 166400     | 0.00595  |
+| `probe`       | 4/4  | 28.62    | 11    | 27606     | 982        | 140928     | 0.00577  |
+| `interactive` | 4/4  | 51.47    | 20    | 34674     | 1418       | 275584     | 0.00761  |
+
+**Managed live attach (`dotnet-live-attach`, `bun-live-attach` — where `gdb -batch` does not apply):**
+
+| Arm           | Pass | Wall (s) | Tools | Input tok | Output tok | Cache read | Cost ($) |
+| ------------- | ---- | -------- | ----- | --------- | ---------- | ---------- | -------- |
+| `shell`       | 1/2  | 267.18   | 26    | 15047     | 5259       | 460544     | 0.00931  |
+| `probe`       | 2/2  | 24.86    | 11    | 22285     | 880        | 151936     | 0.00457  |
+| `interactive` | 2/2  | 52.71    | 42    | 45310     | 3111       | 496512     | 0.01182  |
+
+### Round 1 vs round 2 key deltas
+
+- **`live-attach-hang` (`probe` before vs after `--frame-name`):** Dropped from
+  `20.17s / 14 tools / 172,800 cache read / $0.00359` (Round 1) to
+  `8.07s / 4 tools / 43,904 cache read / $0.00169` (Round 2) — **2.5× faster,
+  3.5× fewer tool calls, and 3.9× fewer cache-read tokens**, matching or
+  beating `gdb -batch` (`10.71s / 4 tools / 56,192 cache read / $0.00179`).
+- **Caveats:** `n=1` per cell means small differences on the first 4 tasks
+  (`c-loop-corruption`, `bun-closure-sourcemap`, `logic-ts-offbyone`) include
+  normal model variance. On `dotnet-live-attach / shell`, unrecorded tokens/cost
+  from the timeout mean `shell`'s actual total cost was higher than `$0.01526`.
 
 ## Verdict
 
-1. **Ordinary logic bugs and C/C++ tasks:** `shell` won Round 1 on wall time
-   (33.80s), tool calls (13), cache-read tokens (180k), and cost (`$0.00721`).
-   `gdb -batch` already handles one-shot native attach cleanly.
-2. **Interactive multi-turn stepping for agents:** Consistently the slowest and
-   most expensive arm (`68.84s`, `33` tools, `519k` cache-read tokens,
-   `$0.01024`). Its primary role in `mcp-dap-router` is as a finished,
-   formally-modeled multi-adapter reference implementation rather than a
-   daily-driver agent speedup.
-3. **One-shot `dapctl probe`:** Narrow practical niche — live inspection on
-   managed runtimes without a native batch CLI (`.NET` via `netcoredbg`, Bun via
-   `bun-dap`). Round 2's live sweep remains the final empirical check on that
-   niche.
-4. **`bun-dap`:** Highest standalone practical utility today — fills a real gap
-   for human Neovim, Helix, and Zed users while Bun lacks a standalone DAP
-   binary, independent of the AI-agent thesis.
+1. **Ordinary logic bugs:** No debugger is needed — `shell` answered
+   `logic-ts-offbyone` directly in `4.54s` / `1` tool / `$0.00100`.
+2. **One-shot `dapctl probe` earned its keep on managed live attach:** Once
+   `--frame-name` was added, `probe` achieved **6/6 PASS** and beat both `shell`
+   and `interactive` on wall time (`53.48s` vs `309.43s` / `104.18s`), tool
+   calls (`22` vs `38` / `62`), cache-read tokens (`293k` vs `627k` / `772k`),
+   and cost (`$0.01034` vs `$0.01526+` / `$0.01943`). The gap was largest
+   precisely where no native batch CLI exists:
+   - `dotnet-live-attach`: `probe` **PASS in `10.80s` (`4` tools, `$0.00192`)**
+     vs `shell` **TIMEOUT at `182.02s`**.
+   - `bun-live-attach`: `probe` **PASS in `14.06s` (`7` tools, `$0.00265`)**
+     vs `shell` **`85.17s` (`26` tools, `$0.00931`)** — **6.1× faster and
+     3.5× cheaper**.
+3. **Interactive multi-turn stepping remains the wrong default for agents:**
+   Across both rounds, `interactive` carried heavy turn/context overhead
+   (Round 2: `104.18s`, `62` tools, `772k` cache read, `$0.01943` — roughly
+   **2× slower, 2.8× more tool calls, and 1.9× more expensive** than `probe`).
+4. **`bun-dap` has clear dual value:** Standalone utility for human Neovim,
+   Helix, and Zed users today, plus the backend enabling `dapctl probe` to beat
+   ad-hoc WebSocket scripting on live Bun processes by ~6× wall time.
